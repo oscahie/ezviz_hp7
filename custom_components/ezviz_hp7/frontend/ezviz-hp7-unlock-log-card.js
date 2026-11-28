@@ -1,11 +1,13 @@
 /*
- * EZVIZ HP7 unlock log card: the latest door and gate openings, each with
- * the picture the door station took. Tap a picture to see it large.
+ * EZVIZ HP7 unlock log card: the latest door and gate openings and doorbell
+ * calls, newest first, each with the picture the door station took. Tap a
+ * picture to see it large.
  *
  *   type: custom:ezviz-hp7-unlock-log-card
  *   title: Aperturas          # optional
  *   serial: BK0000000         # optional; every door station when left out
  *   limit: 10                 # optional, 1 to 10
+ *   calls: false              # optional: leave the calls out
  *   entity: event.door_unlock # optional: reload the moment it changes
  *
  * Rows come from the ezviz_hp7/unlock_log websocket command; picture links
@@ -14,14 +16,16 @@
  */
 const TEXT = {
   en: {
-    title: "Unlocks", empty: "No unlocks yet", error: "Could not load the unlocks",
-    door: "Door", gate: "Gate", unknown: "Unknown",
+    title: "Unlocks and calls", title_unlocks: "Unlocks",
+    empty: "Nothing yet", error: "Could not load the log",
+    door: "Door", gate: "Gate", unknown: "Unknown", call: "Call",
     unlock_face: "Face", unlock_palm: "Palm", unlock_qr: "QR code", unlock_rfid: "Card",
     unlock_code: "Code", unlock_app: "App",
   },
   es: {
-    title: "Aperturas", empty: "Aún no hay aperturas", error: "No se pudieron cargar las aperturas",
-    door: "Puerta", gate: "Portón", unknown: "Desconocido",
+    title: "Aperturas y llamadas", title_unlocks: "Aperturas",
+    empty: "Aún no hay nada", error: "No se pudo cargar el registro",
+    door: "Puerta", gate: "Portón", unknown: "Desconocido", call: "Llamada",
     unlock_face: "Cara", unlock_palm: "Palma", unlock_qr: "Código QR", unlock_rfid: "Tarjeta",
     unlock_code: "Código", unlock_app: "App",
   },
@@ -30,7 +34,7 @@ const ICONS = {
   unlock_face: "mdi:face-recognition", unlock_palm: "mdi:hand-back-right",
   unlock_qr: "mdi:qrcode",
   unlock_rfid: "mdi:card-account-details", unlock_code: "mdi:dialpad",
-  unlock_app: "mdi:cellphone", other: "mdi:lock-open-variant",
+  unlock_app: "mdi:cellphone", other: "mdi:lock-open-variant", call: "mdi:doorbell",
 };
 const RELOAD_MS = 5 * 60 * 1000;
 
@@ -85,7 +89,9 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
         const msg = { type: "ezviz_hp7/unlock_log" };
         if (this._config.serial) msg.serial = String(this._config.serial);
         const res = await this._hass.callWS(msg);
-        this._rows = (res.unlocks || []).slice(0, Math.max(1, Math.min(10, this._config.limit || 10)));
+        const rows = (res.unlocks || []).filter(
+          (row) => this._config.calls !== false || row.kind !== "call");
+        this._rows = rows.slice(0, Math.max(1, Math.min(10, this._config.limit || 10)));
         this._error = false;
       } catch (err) {
         this._error = true;
@@ -106,7 +112,8 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
 
   _render() {
     if (!this.shadowRoot) return;
-    const title = this._config?.title ?? this._t("title");
+    const title = this._config?.title
+      ?? this._t(this._config?.calls === false ? "title_unlocks" : "title");
     const rows = this._rows;
     let body;
     if (this._error && !rows) {
@@ -117,13 +124,22 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
       body = `<div class="msg">${this._t("empty")}</div>`;
     } else {
       body = rows.map((row, i) => {
+        const pic = row.picture
+          ? `<img class="thumb" data-i="${i}" src="${row.picture}" loading="lazy" alt="">`
+          : `<div class="thumb none"><ha-icon icon="mdi:image-off-outline"></ha-icon></div>`;
+        if (row.kind === "call") {
+          return `<div class="row">${pic}
+          <div class="info">
+            <div class="who">${this._t("call")}</div>
+            <div class="sub"><ha-icon icon="${ICONS.call}"></ha-icon></div>
+          </div>
+          <div class="when">${this._when(row)}</div>
+        </div>`;
+        }
         const method = row.category ? this._t(row.category) : "";
         const who = row.user || "";  // the enrolment name, as the unlock event gives it
         const icon = ICONS[row.category] || ICONS.other;
         const lock = row.lock === "gate" ? this._t("gate") : this._t("door");
-        const pic = row.picture
-          ? `<img class="thumb" data-i="${i}" src="${row.picture}" loading="lazy" alt="">`
-          : `<div class="thumb none"><ha-icon icon="mdi:image-off-outline"></ha-icon></div>`;
         return `<div class="row">${pic}
           <div class="info">
             <div class="who">${escapeHtml(who || method || row.who || this._t("unknown"))}</div>
@@ -185,6 +201,6 @@ if (!customElements.get("ezviz-hp7-unlock-log-card")) {
   window.customCards.push({
     type: "ezviz-hp7-unlock-log-card",
     name: "EZVIZ HP7 unlock log",
-    description: "Latest door and gate unlocks with their pictures.",
+    description: "Latest door and gate unlocks and doorbell calls with their pictures.",
   });
 }

@@ -180,6 +180,9 @@ class Hp7Coordinator(DataUpdateCoordinator):
         self._unlock_log: list[dict[str, Any]] | None = None
         self._unlock_log_marker: Any = None
         self._unlock_log_read: float = 0.0
+        # Log reads still owed after a call or unlock push (one per refresh
+        # the push schedules: the message list fills in a few seconds late).
+        self._unlock_log_reads_due = 0
         self._last_unlock: dict[str, Any] | None = None
         # Relay handle, set by the camera platform once it exists. Used to
         # back polling off while someone is watching the LAN stream (#44).
@@ -371,13 +374,21 @@ class Hp7Coordinator(DataUpdateCoordinator):
 
         return data
 
-    async def _async_refresh_unlock_log(self) -> None:
-        """Read the unlock log at start, after a new unlock, and twice an hour.
+    def unlock_log_event_pushed(self, reads: int) -> None:
+        """A call or unlock was pushed: read the log on the next ``reads`` refreshes."""
+        self._unlock_log_reads_due = max(self._unlock_log_reads_due, reads)
 
-        A gate opening (10243) or an unlock hidden between two polls is
-        caught by the half-hourly read at the latest.
+    async def _async_refresh_unlock_log(self) -> None:
+        """Read the unlock log at start, after a new unlock or pushed call,
+        and twice an hour.
+
+        A gate opening (10243), an unlock hidden between two polls or a call
+        without channel-99 push is caught by the half-hourly read at the
+        latest.
         """
-        if (
+        if self._unlock_log_reads_due > 0:
+            self._unlock_log_reads_due -= 1
+        elif (
             self._unlock_log is not None
             and self._unlock_log_read
             and time.monotonic() - self._unlock_log_read < UNLOCK_LOG_MAX_AGE

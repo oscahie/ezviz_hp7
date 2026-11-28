@@ -105,3 +105,50 @@ async def test_picture_view(hass, hass_client, aioclient_mock):
     await client.get("/api/ezviz_hp7/unlock_picture/entry1/m1")
     assert aioclient_mock.call_count == 1
     assert (await client.get("/api/ezviz_hp7/unlock_picture/entry1/nope")).status == 404
+
+
+def _call(i, t=None):
+    """A doorbell call as the HP7 Pro lists it: subType 2701, no alarmType."""
+    return {
+        "msgId": f"c{i}",
+        "subType": "2701",
+        "time": t if t is not None else 1_000_000 + i,
+        "timeStr": f"2026-11-28 12:{i % 60:02d}:00",
+        "title": "Your doorbell is ringing",
+        "pic": f"https://pic/c{i}",
+        "picCrypt": 1,
+        "ext": {"text": "somebody there ring the door", "callingStatus": 1},
+    }
+
+
+def test_calls_are_logged_with_the_unlocks():
+    row = unlock_log.entry_from_message(_call(1))
+    assert row["kind"] == "call" and row["lock"] is None and row["who"] is None
+    assert row["pic"] == "https://pic/c1" and row["crypt"]
+    assert unlock_log.entry_from_message(_msg(1, 10242, "Card"))["kind"] == "unlock"
+
+    page = [_msg(1, 10242, "Card", t=3000), _call(2, t=2000), _msg(3, 10079, t=1000)]
+    client = MagicMock()
+    client.get_device_messages_list.side_effect = (
+        lambda serial, limit, date, end_time: {"message": page if date == "20261128" else []}
+    )
+    rows = unlock_log.fetch_unlock_log(client, SERIAL, now=datetime(2026, 11, 28, 12))
+    assert [r["id"] for r in rows] == ["m1", "c2"]  # chronological, detections left out
+
+
+async def test_websocket_call_rows(hass, hass_ws_client):
+    assert await async_setup_component(hass, "http", {})
+    await unlock_log.async_setup_unlock_log(hass)
+    coordinator = MagicMock()
+    coordinator.data = {
+        "unlock_log": [
+            unlock_log.entry_from_message(_call(5, t=2_000_000)),
+            unlock_log.entry_from_message(_msg(1, 10242, "Card")),
+        ]
+    }
+    hass.data.setdefault(DOMAIN, {})["entry1"] = {"serial": SERIAL, "coordinator": coordinator}
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "ezviz_hp7/unlock_log"})
+    rows = (await client.receive_json())["result"]["unlocks"]
+    assert [r["kind"] for r in rows] == ["call", "unlock"]
+    assert rows[0]["picture"].startswith("/api/ezviz_hp7/unlock_picture/entry1/c5?authSig=")

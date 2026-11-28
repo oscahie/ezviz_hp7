@@ -1,8 +1,9 @@
-"""Unlock log: the latest door and gate openings, with their pictures.
+"""Unlock log: the latest door and gate openings and calls, with their pictures.
 
 The door station keeps a picture of every unlock in EZVIZ's message list
 (``alarmType`` 10242 = lock, 10243 = gate), with who opened it in
-``ext.customerType``. This module reads that list, serves the pictures
+``ext.customerType``, and of every doorbell call (``subType`` 2701, no
+``alarmType``; verified on an HP7 Pro, 28 Nov 2026). This module reads that list, serves the pictures
 decrypted through Home Assistant (signed links, never public) and gives the
 ``ezviz-hp7-unlock-log-card`` its rows over the websocket API.
 """
@@ -33,6 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 ALARM_TYPE_LOCK = 10242
 ALARM_TYPE_GATE = 10243
 UNLOCK_ALARM_TYPES = {ALARM_TYPE_LOCK: "door", ALARM_TYPE_GATE: "gate"}
+SUBTYPE_CALL = "2701"
 
 LOG_SIZE = 10
 DAYS_BACK = 7  # how far back the list is searched for LOG_SIZE unlocks
@@ -76,28 +78,45 @@ def messages_from_answer(answer: Any) -> list[dict[str, Any]]:
 def entry_from_message(
     message: dict[str, Any], categorize: Any = None
 ) -> dict[str, Any] | None:
-    """A log row from a message-list entry, or None if it is not an unlock.
+    """A log row from a message-list entry, or None if it is not an unlock or a call.
 
     ``categorize(customer_type)`` returns the unlock category
     ("unlock_face", ...) the integration already derives for the unlock
-    event; without it the category is left out.
+    event; without it the category is left out. Calls name nobody.
     """
     ext = _ext(message)
-    kind = UNLOCK_ALARM_TYPES.get(_alarm_type(ext) or 0)
     msg_id = message.get("msgId")
-    if kind is None or not msg_id:
+    if not msg_id:
         return None
-    who = ext.get("customerType") or ext.get("customType")
-    who = str(who) if who else None
     try:
         when = int(message.get("time"))
     except (TypeError, ValueError):
         when = None
+    if str(message.get("subType")) == SUBTYPE_CALL:
+        return {
+            "id": str(msg_id),
+            "time": when,
+            "time_str": message.get("timeStr"),
+            "kind": "call",
+            "lock": None,
+            "who": None,
+            "category": None,
+            "user": None,
+            "title": message.get("title"),
+            "pic": message.get("pic") or None,
+            "crypt": str(message.get("picCrypt") or "0") not in ("0", ""),
+        }
+    kind = UNLOCK_ALARM_TYPES.get(_alarm_type(ext) or 0)
+    if kind is None:
+        return None
+    who = ext.get("customerType") or ext.get("customType")
+    who = str(who) if who else None
     category = categorize(who) if categorize and who else None
     return {
         "id": str(msg_id),
         "time": when,  # epoch milliseconds
         "time_str": message.get("timeStr"),
+        "kind": "unlock",
         "lock": kind,
         "who": who,
         "category": category,
@@ -115,7 +134,7 @@ def entry_from_message(
 def fetch_unlock_log(
     client: Any, serial: str, categorize: Any = None, *, now: datetime | None = None
 ) -> list[dict[str, Any]]:
-    """Blocking: the ``LOG_SIZE`` newest unlocks, newest first.
+    """Blocking: the ``LOG_SIZE`` newest unlocks and calls, newest first.
 
     The list is read day by day (it is filed by date) and paged with the
     ``time`` of the last entry of the previous page; detections fill most of
@@ -169,7 +188,7 @@ def _key_of(hass: HomeAssistant, entry_id: str) -> str:
 
 
 class UnlockPictureView(HomeAssistantView):
-    """The decrypted picture of one unlock (signed link from the websocket)."""
+    """The decrypted picture of one unlock or call (signed link from the websocket)."""
 
     url = "/api/ezviz_hp7/unlock_picture/{entry_id}/{msg_id}"
     name = "api:ezviz_hp7:unlock_picture"
@@ -221,7 +240,8 @@ class UnlockPictureView(HomeAssistantView):
 )
 @callback
 def ws_unlock_log(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
-    """Rows of every (or one) door station, newest first, with signed picture links."""
+    """Unlock and call rows of every (or one) door station, newest first,
+    with signed picture links."""
     wanted = msg.get("serial")
     rows: list[dict[str, Any]] = []
     for entry_id, data in (hass.data.get(DOMAIN) or {}).items():
@@ -244,6 +264,7 @@ def ws_unlock_log(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> 
                     "serial": serial,
                     "time": row.get("time"),
                     "time_str": row.get("time_str"),
+                    "kind": row.get("kind") or "unlock",
                     "lock": row.get("lock"),
                     "who": row.get("who"),
                     "user": row.get("user"),
