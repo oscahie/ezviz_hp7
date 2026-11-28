@@ -63,8 +63,23 @@ def test_fetch_pages_and_days():
     assert rows[0]["id"] == "m100"  # newest first
     # Page 2 asked with the time of the last entry of page 1.
     assert client.get_device_messages_list.call_args_list[1].kwargs["end_time"] == str(5000 - 49)
-    # Stopped once 10 were found: no third day read.
-    assert all(c.kwargs["date"] != "20261125" for c in client.get_device_messages_list.call_args_list)
+    # No calls: all 7 days are searched for them, and no more.
+    dates = {c.kwargs["date"] for c in client.get_device_messages_list.call_args_list}
+    assert "20261121" in dates and "20261120" not in dates
+
+
+def test_fetch_keeps_ten_of_each_kind_and_stops_when_both_are_full():
+    today = [_msg(i, 10242, "Card", t=9000 - i) for i in range(12)]
+    today += [_call(100 + i, t=8000 - i) for i in range(12)]
+    client = MagicMock()
+    client.get_device_messages_list.side_effect = (
+        lambda serial, limit, date, end_time: {"message": today if date == "20261128" else []}
+    )
+    rows = unlock_log.fetch_unlock_log(client, SERIAL, now=datetime(2026, 11, 28, 12))
+    assert sum(r["kind"] == "unlock" for r in rows) == 10
+    assert sum(r["kind"] == "call" for r in rows) == 10
+    assert [r["time"] for r in rows] == sorted((r["time"] for r in rows), reverse=True)
+    assert client.get_device_messages_list.call_count == 1  # 24 < 50: one page, one day
 
 
 async def test_websocket_rows_have_signed_pictures(hass, hass_ws_client):

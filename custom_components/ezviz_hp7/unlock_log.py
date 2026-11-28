@@ -36,8 +36,8 @@ ALARM_TYPE_GATE = 10243
 UNLOCK_ALARM_TYPES = {ALARM_TYPE_LOCK: "door", ALARM_TYPE_GATE: "gate"}
 SUBTYPE_CALL = "2701"
 
-LOG_SIZE = 10
-DAYS_BACK = 7  # how far back the list is searched for LOG_SIZE unlocks
+LOG_SIZE = 10  # rows of each kind (unlocks, calls)
+DAYS_BACK = 7  # how far back the list is searched for LOG_SIZE of each kind
 PAGE_SIZE = 50
 MAX_PAGES_PER_DAY = 6
 
@@ -134,7 +134,8 @@ def entry_from_message(
 def fetch_unlock_log(
     client: Any, serial: str, categorize: Any = None, *, now: datetime | None = None
 ) -> list[dict[str, Any]]:
-    """Blocking: the ``LOG_SIZE`` newest unlocks and calls, newest first.
+    """Blocking: the ``LOG_SIZE`` newest unlocks and the ``LOG_SIZE`` newest
+    calls, together, newest first.
 
     The list is read day by day (it is filed by date) and paged with the
     ``time`` of the last entry of the previous page; detections fill most of
@@ -160,10 +161,15 @@ def fetch_unlock_log(
             if not last or str(last) == end_time:
                 break
             end_time = str(last)
-        if len(found) >= LOG_SIZE:
+        if all(
+            sum(r["kind"] == kind for r in found.values()) >= LOG_SIZE
+            for kind in ("unlock", "call")
+        ):
             break
     rows = sorted(found.values(), key=lambda r: r["time"] or 0, reverse=True)
-    return rows[:LOG_SIZE]
+    unlocks = [r for r in rows if r["kind"] == "unlock"][:LOG_SIZE]
+    calls = [r for r in rows if r["kind"] == "call"][:LOG_SIZE]
+    return sorted(unlocks + calls, key=lambda r: r["time"] or 0, reverse=True)
 
 
 def _entry_data(hass: HomeAssistant, entry_id: str) -> dict[str, Any] | None:
@@ -274,7 +280,12 @@ def ws_unlock_log(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> 
                 }
             )
     rows.sort(key=lambda r: r["time"] or 0, reverse=True)
-    connection.send_result(msg["id"], {"unlocks": rows[:LOG_SIZE]})
+    unlocks = [r for r in rows if r["kind"] == "unlock"][:LOG_SIZE]
+    calls = [r for r in rows if r["kind"] == "call"][:LOG_SIZE]
+    connection.send_result(
+        msg["id"],
+        {"unlocks": sorted(unlocks + calls, key=lambda r: r["time"] or 0, reverse=True)},
+    )
 
 
 async def async_setup_unlock_log(hass: HomeAssistant) -> None:
