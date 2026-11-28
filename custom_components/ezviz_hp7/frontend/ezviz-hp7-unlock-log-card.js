@@ -1,35 +1,35 @@
 /*
  * EZVIZ HP7 unlock log card: the latest door and gate openings and doorbell
- * calls, newest first and grouped by day, each with the picture the door
- * station took. Tabs show everything, only the calls or only the unlocks.
+ * rings, newest first and grouped by day, each with the picture the door
+ * station took. Tabs show everything, only the rings or only the unlocks.
  * Tap a picture to see it large.
  *
  *   type: custom:ezviz-hp7-unlock-log-card
  *   title: Aperturas          # optional
  *   serial: BK0000000         # optional; every door station when left out
  *   limit: 10                 # optional, 1 to 10 rows of each kind
- *   tab: all                  # optional: first tab, all / calls / unlocks
+ *   tab: all                  # optional: first tab, all / rings / unlocks
  *   entity: event.door_unlock # optional: reload the moment it changes
  *
  * Rows come from the ezviz_hp7/unlock_log websocket command (the 10 newest
- * unlocks and the 10 newest calls of the last 7 days); picture links are
+ * unlocks and the 10 newest rings of the last 7 days); picture links are
  * signed by Home Assistant and expire after an hour, so the list is reloaded
  * every few minutes.
  */
 const TEXT = {
   en: {
-    title: "Unlocks and calls", empty: "Nothing yet", error: "Could not load the log",
-    all: "All", calls: "Calls", unlocks: "Unlocks", refresh: "Refresh",
+    title: "Unlocks and rings", empty: "Nothing yet", error: "Could not load the log",
+    all: "All", rings: "Rings", unlocks: "Unlocks", refresh: "Refresh",
     today: "Today", yesterday: "Yesterday",
-    door: "Door", gate: "Gate", unknown: "Unknown", call: "Call", doorbell: "Doorbell",
+    gate: "Gate", unknown: "Unknown", call: "Ring",
     unlock_face: "Face", unlock_palm: "Palm", unlock_qr: "QR code", unlock_rfid: "Card",
     unlock_code: "Code", unlock_app: "App",
   },
   es: {
     title: "Aperturas y llamadas", empty: "Aún no hay nada", error: "No se pudo cargar el registro",
-    all: "Todo", calls: "Llamadas", unlocks: "Aperturas", refresh: "Recargar",
+    all: "Todo", rings: "Llamadas", unlocks: "Aperturas", refresh: "Recargar",
     today: "Hoy", yesterday: "Ayer",
-    door: "Puerta", gate: "Portón", unknown: "Desconocido", call: "Llamada", doorbell: "Timbre",
+    gate: "Portón", unknown: "Desconocido", call: "Llamada",
     unlock_face: "Cara", unlock_palm: "Palma", unlock_qr: "Código QR", unlock_rfid: "Tarjeta",
     unlock_code: "Código", unlock_app: "App",
   },
@@ -40,13 +40,14 @@ const ICONS = {
   unlock_rfid: "mdi:card-account-details", unlock_code: "mdi:dialpad",
   unlock_app: "mdi:cellphone", other: "mdi:lock-open-variant", call: "mdi:doorbell",
 };
-const TABS = { all: null, calls: "call", unlocks: "unlock" };
+const TABS = { all: null, rings: "call", unlocks: "unlock" };
 const RELOAD_MS = 5 * 60 * 1000;
 
 class EzvizHp7UnlockLogCard extends HTMLElement {
   setConfig(config) {
     this._config = { limit: 10, ...(config || {}) };
-    this._tab = TABS[this._config.tab] !== undefined ? this._config.tab : "all";
+    const tab = this._config.tab === "calls" ? "rings" : this._config.tab;
+    this._tab = TABS[tab] !== undefined ? tab : "all";
     this._rows = null;
     this._error = false;
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
@@ -141,17 +142,17 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
       return `<div class="row">${pic}
         <div class="info">
           <div class="who">${this._t("call")}</div>
-          <div class="sub"><ha-icon icon="${ICONS.call}"></ha-icon>${this._t("doorbell")}</div>
         </div>${when}</div>`;
     }
     const method = row.category ? this._t(row.category) : "";
     const who = row.user || "";  // the enrolment name, as the unlock event gives it
     const icon = ICONS[row.category] || ICONS.other;
-    const lock = row.lock === "gate" ? this._t("gate") : this._t("door");
+    // The door is the usual case; only a gate opening says so.
+    const parts = [method, row.lock === "gate" ? this._t("gate") : ""].filter(Boolean);
     return `<div class="row">${pic}
       <div class="info">
         <div class="who">${escapeHtml(who || method || row.who || this._t("unknown"))}</div>
-        <div class="sub"><ha-icon icon="${icon}"></ha-icon>${escapeHtml(method)}${method ? " · " : ""}${lock}</div>
+        <div class="sub"><ha-icon icon="${icon}"></ha-icon>${escapeHtml(parts.join(" · "))}</div>
       </div>${when}</div>`;
   }
 
@@ -256,6 +257,6 @@ if (!customElements.get("ezviz-hp7-unlock-log-card")) {
   window.customCards.push({
     type: "ezviz-hp7-unlock-log-card",
     name: "EZVIZ HP7 unlock log",
-    description: "Latest door and gate unlocks and doorbell calls with their pictures.",
+    description: "Latest door and gate unlocks and doorbell rings with their pictures.",
   });
 }
