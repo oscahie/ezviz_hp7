@@ -112,6 +112,21 @@ async def test_csv_ext_push_reaches_the_listener(hass):
     await listener.async_stop()
 
 
+async def test_call_and_unlock_pushes_reread_the_unlock_log(hass):
+    coordinator = _coordinator()
+    listener = push.Hp7PushListener(hass, MagicMock(), coordinator)
+    listener._on_message({"pushType": 2, "ext": {"device_serial": SERIAL, "calling_id": "1"}})
+    await hass.async_block_till_done()
+    coordinator.unlock_log_event_pushed.assert_called_once_with(len(push.REFRESH_DELAYS))
+    listener._on_message({"pushType": 1, "ext": {"device_serial": SERIAL, "alert_type_code": 10079}})
+    await hass.async_block_till_done()
+    assert coordinator.unlock_log_event_pushed.call_count == 1  # detections don't
+    listener._on_message({"pushType": 1, "ext": {"device_serial": SERIAL, "alert_type_code": 10242}})
+    await hass.async_block_till_done()
+    assert coordinator.unlock_log_event_pushed.call_count == 2
+    await listener.async_stop()
+
+
 def test_saved_keys_are_wrapped_with_the_user_id():
     c = _client([])
     c._user_id = "user-1"

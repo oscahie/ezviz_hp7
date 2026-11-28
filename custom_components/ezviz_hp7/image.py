@@ -92,8 +92,15 @@ class Hp7UnlockImage(CoordinatorEntity, ImageEntity):
                 }
             )
         log = data.get("unlock_log")
-        if isinstance(log, list) and log and isinstance(log[0], dict):
-            row = log[0]
+        # The log also lists calls; this image shows the newest unlock.
+        row = next(
+            (
+                r for r in (log if isinstance(log, list) else [])
+                if isinstance(r, dict) and r.get("kind", "unlock") == "unlock"
+            ),
+            None,
+        )
+        if row is not None:
             candidates.append(
                 {
                     "key": ("log", row.get("id")),
