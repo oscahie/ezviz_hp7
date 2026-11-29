@@ -35,6 +35,10 @@ ALARM_TYPE_LOCK = 10242
 ALARM_TYPE_GATE = 10243
 UNLOCK_ALARM_TYPES = {ALARM_TYPE_LOCK: "door", ALARM_TYPE_GATE: "gate"}
 SUBTYPE_CALL = "2701"
+# ext.callingStatus of a call, as the EZVIZ app's call history labels it
+# (BellCallRecordAdapter, app 7.6.1): 1 missed (every call starts so),
+# 2 answered (the app reports it on answering), 3 cancelled.
+CALL_STATUS = {1: "missed", 2: "answered", 3: "cancelled"}
 
 LOG_SIZE = 10  # rows of each kind (unlocks, calls)
 DAYS_BACK = 7  # how far back the list is searched for LOG_SIZE of each kind
@@ -93,11 +97,16 @@ def entry_from_message(
     except (TypeError, ValueError):
         when = None
     if str(message.get("subType")) == SUBTYPE_CALL:
+        try:
+            status = CALL_STATUS.get(int(ext.get("callingStatus")))
+        except (TypeError, ValueError):
+            status = None
         return {
             "id": str(msg_id),
             "time": when,
             "time_str": message.get("timeStr"),
             "kind": "call",
+            "call_status": status,
             "lock": None,
             "who": None,
             "category": None,
@@ -271,6 +280,7 @@ def ws_unlock_log(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> 
                     "time": row.get("time"),
                     "time_str": row.get("time_str"),
                     "kind": row.get("kind") or "unlock",
+                    "call_status": row.get("call_status"),
                     "lock": row.get("lock"),
                     "who": row.get("who"),
                     "user": row.get("user"),

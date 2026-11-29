@@ -140,6 +140,11 @@ def test_calls_are_logged_with_the_unlocks():
     row = unlock_log.entry_from_message(_call(1))
     assert row["kind"] == "call" and row["lock"] is None and row["who"] is None
     assert row["pic"] == "https://pic/c1" and row["crypt"]
+    assert row["call_status"] == "missed"
+    answered = _call(2); answered["ext"]["callingStatus"] = 2
+    assert unlock_log.entry_from_message(answered)["call_status"] == "answered"
+    odd = _call(3); odd["ext"]["callingStatus"] = 7
+    assert unlock_log.entry_from_message(odd)["call_status"] is None
     assert unlock_log.entry_from_message(_msg(1, 10242, "Card"))["kind"] == "unlock"
 
     page = [_msg(1, 10242, "Card", t=3000), _call(2, t=2000), _msg(3, 10079, t=1000)]
@@ -166,4 +171,5 @@ async def test_websocket_call_rows(hass, hass_ws_client):
     await client.send_json({"id": 1, "type": "ezviz_hp7/unlock_log"})
     rows = (await client.receive_json())["result"]["unlocks"]
     assert [r["kind"] for r in rows] == ["call", "unlock"]
+    assert rows[0]["call_status"] == "missed"
     assert rows[0]["picture"].startswith("/api/ezviz_hp7/unlock_picture/entry1/c5?authSig=")

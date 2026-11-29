@@ -22,6 +22,7 @@ const TEXT = {
     all: "All", rings: "Rings", unlocks: "Unlocks", refresh: "Refresh",
     today: "Today", yesterday: "Yesterday",
     gate: "Gate", unknown: "Unknown", call: "Ring",
+    missed: "Missed", answered: "Answered", cancelled: "Cancelled",
     unlock_face: "Face", unlock_palm: "Palm", unlock_qr: "QR code", unlock_rfid: "Card",
     unlock_code: "Code", unlock_app: "App",
   },
@@ -30,6 +31,7 @@ const TEXT = {
     all: "Todo", rings: "Llamadas", unlocks: "Aperturas", refresh: "Recargar",
     today: "Hoy", yesterday: "Ayer",
     gate: "Portón", unknown: "Desconocido", call: "Llamada",
+    missed: "Perdida", answered: "Contestada", cancelled: "Cancelada",
     unlock_face: "Cara", unlock_palm: "Palma", unlock_qr: "Código QR", unlock_rfid: "Tarjeta",
     unlock_code: "Código", unlock_app: "App",
   },
@@ -142,6 +144,7 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
       return `<div class="row">${pic}
         <div class="info">
           <div class="who">${this._t("call")}</div>
+          ${row.call_status ? `<div class="sub">${this._t(row.call_status)}</div>` : ""}
         </div>${when}</div>`;
     }
     const method = row.category ? this._t(row.category) : "";
