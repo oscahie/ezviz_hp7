@@ -150,8 +150,10 @@ class EzvizHp7UnlockLogCard extends HTMLElement {
     const method = row.category ? this._t(row.category) : "";
     const who = row.user || "";  // the enrolment name, as the unlock event gives it
     const icon = ICONS[row.category] || ICONS.other;
-    // The door is the usual case; only a gate opening says so.
-    const parts = [method, row.lock === "gate" ? this._t("gate") : ""].filter(Boolean);
+    // The door is the usual case; only a gate opening says so. Without a
+    // name (card, code, app) the method is already the main line, so the
+    // line below shows only its icon instead of repeating it.
+    const parts = [who ? method : "", row.lock === "gate" ? this._t("gate") : ""].filter(Boolean);
     return `<div class="row">${pic}
       <div class="info">
         <div class="who">${escapeHtml(who || method || row.who || this._t("unknown"))}</div>
