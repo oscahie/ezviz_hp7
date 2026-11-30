@@ -89,3 +89,26 @@ def test_old_hp7_reports_keypad_block_but_has_no_keypad():
     out = _api()._parse_extra_states(SERIAL, old)
     assert "keypad_backlight_on" not in out
     assert out["indicator_light_on"] is True
+
+
+def test_ring_sound_and_watermark_states():
+    info = {"SWITCH": [{"type": 39, "enable": 1}, {"type": 702, "enable": False}]}
+    out = _api()._parse_extra_states(SERIAL, info)
+    assert out["ring_sound_on"] is True
+    assert out["logo_watermark_on"] is False
+
+
+def test_ring_sound_and_watermark_absent_when_not_reported():
+    out = _api()._parse_extra_states(SERIAL, {"SWITCH": [{"type": 7, "enable": True}]})
+    assert "ring_sound_on" not in out
+    assert "logo_watermark_on" not in out
+
+
+def test_ring_sound_and_watermark_writes():
+    api = _api()
+    assert api.set_ring_sound(SERIAL, False)
+    api._client.switch_status.assert_called_with(SERIAL, 39, False)
+    assert api.set_logo_watermark(SERIAL, True)
+    api._client.switch_status.assert_called_with(SERIAL, 702, True)
+    api._client.switch_status.side_effect = RuntimeError("boom")
+    assert api.set_logo_watermark(SERIAL, False) is False

@@ -183,6 +183,12 @@
       },
       "keypad_backlight": {
         "name": "Retroilluminazione Tastiera"
+      },
+      "ring_sound": {
+        "name": "Suoneria del campanello"
+      },
+      "logo_watermark": {
+        "name": "Filigrana del logo"
       }
     },
     "camera": {
