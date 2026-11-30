@@ -183,6 +183,12 @@
       },
       "keypad_backlight": {
         "name": "Retroiluminación Teclado"
+      },
+      "ring_sound": {
+        "name": "Sonido del timbre del telefonillo"
+      },
+      "logo_watermark": {
+        "name": "Marca de agua del logotipo"
       }
     },
     "camera": {
