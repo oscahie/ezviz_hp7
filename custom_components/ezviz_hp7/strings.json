@@ -183,6 +183,12 @@
       },
       "keypad_backlight": {
         "name": "Keypad Backlight"
+      },
+      "ring_sound": {
+        "name": "Doorbell Ring Sound"
+      },
+      "logo_watermark": {
+        "name": "Logo Watermark"
       }
     },
     "camera": {

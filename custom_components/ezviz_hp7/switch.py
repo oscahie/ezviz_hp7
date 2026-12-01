@@ -35,6 +35,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     status = coordinator.data or {}
     if "indicator_light_on" in status:
         entities.append(EzvizHp7IndicatorLightSwitch(coordinator, api, serial, model))
+    if "ring_sound_on" in status:
+        entities.append(EzvizHp7RingSoundSwitch(coordinator, api, serial, model))
+    if "logo_watermark_on" in status:
+        entities.append(EzvizHp7LogoWatermarkSwitch(coordinator, api, serial, model))
     if "keypad_backlight_on" in status:
         entities.append(EzvizHp7KeypadBacklightSwitch(coordinator, api, serial, model))
     else:
@@ -281,6 +285,38 @@ class EzvizHp7IndicatorLightSwitch(_BaseHp7Switch):
 
     async def async_turn_off(self, **kwargs) -> None:
         await self._async_apply(self._api.set_indicator_light, False)
+
+
+class EzvizHp7RingSoundSwitch(_BaseHp7Switch):
+    """Door station "Doorbell Ring Sound" (switch type 39)."""
+
+    _attr_icon = "mdi:bell-ring"
+
+    def __init__(self, coordinator, api, serial: str, model: str) -> None:
+        super().__init__(coordinator, api, serial, model, "ring_sound", "ring_sound_on")
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_ring_sound, True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_ring_sound, False)
+
+
+class EzvizHp7LogoWatermarkSwitch(_BaseHp7Switch):
+    """EZVIZ logo watermark on the video (switch type 702)."""
+
+    _attr_icon = "mdi:watermark"
+
+    def __init__(self, coordinator, api, serial: str, model: str) -> None:
+        super().__init__(
+            coordinator, api, serial, model, "logo_watermark", "logo_watermark_on"
+        )
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_logo_watermark, True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._async_apply(self._api.set_logo_watermark, False)
 
 
 class EzvizHp7KeypadBacklightSwitch(_BaseHp7Switch):

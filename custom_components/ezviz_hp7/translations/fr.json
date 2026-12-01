@@ -183,6 +183,12 @@
       },
       "keypad_backlight": {
         "name": "Rétroéclairage Clavier"
+      },
+      "ring_sound": {
+        "name": "Tonalité de sonnerie de la sonnette"
+      },
+      "logo_watermark": {
+        "name": "Filigrane du logo"
       }
     },
     "camera": {

@@ -183,6 +183,12 @@
       },
       "keypad_backlight": {
         "name": "Podświetlenie klawiatury"
+      },
+      "ring_sound": {
+        "name": "Dźwięk dzwonka drzwiowego"
+      },
+      "logo_watermark": {
+        "name": "Znak wodny logo"
       }
     },
     "camera": {

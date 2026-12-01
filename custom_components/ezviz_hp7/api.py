@@ -1001,6 +1001,12 @@ class Hp7Api:
     # The light at the call button ("Doorbell indicator" in the EZVIZ app);
     # reported as switch type 3 by the HP7 Pro door station.
     _INDICATOR_LIGHT_SWITCH_TYPE = 3
+    # "Doorbell Ring Sound" in the EZVIZ app (door station settings).
+    _RING_SOUND_SWITCH_TYPE = 39
+    # "Logo watermark" in the EZVIZ app: the EZVIZ logo drawn on the video.
+    # The app hides this toggle on the HP7 door stations, but the door
+    # station reports the switch and honours writes to it.
+    _LOGO_WATERMARK_SWITCH_TYPE = 702
     # HP7 Pro keypad: FEATURE_INFO[<idx>][<resource>]["KeypadMgr"]
     # ["KeypadLinkageParam"] holds the backlight and the button sound
     # together ({"soundPromptParam": {"buttonSound": …},
@@ -1051,6 +1057,30 @@ class Hp7Api:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("EZVIZ HP7: indicator light switch failed: %s", exc)
             return False
+
+    def _set_switch_type(self, serial: str, switch_type: int, enable: bool) -> bool:
+        """Write one SWITCH type through the cloud switch_status call."""
+        self.ensure_client()
+        if not self._client:
+            return False
+        try:
+            self._client.switch_status(serial, switch_type, bool(enable))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "EZVIZ HP7: switch type %s write failed: %s", switch_type, exc
+            )
+            return False
+
+    def set_ring_sound(self, serial: str, enable: bool) -> bool:
+        """Toggle the door station's "Doorbell Ring Sound" (switch type 39)."""
+        return self._set_switch_type(serial, self._RING_SOUND_SWITCH_TYPE, enable)
+
+    def set_logo_watermark(self, serial: str, enable: bool) -> bool:
+        """Toggle the EZVIZ logo watermark on the video (switch type 702)."""
+        return self._set_switch_type(
+            serial, self._LOGO_WATERMARK_SWITCH_TYPE, enable
+        )
 
     def set_keypad_backlight(self, serial: str, enable: bool) -> bool:
         """Toggle the HP7 Pro keypad backlight.
@@ -1711,6 +1741,14 @@ class Hp7Api:
                     coerced = self._coerce_bool(sw.get("enable"))
                     if coerced is not None:
                         out["indicator_light_on"] = coerced
+                elif s_type == self._RING_SOUND_SWITCH_TYPE:
+                    coerced = self._coerce_bool(sw.get("enable"))
+                    if coerced is not None:
+                        out["ring_sound_on"] = coerced
+                elif s_type == self._LOGO_WATERMARK_SWITCH_TYPE:
+                    coerced = self._coerce_bool(sw.get("enable"))
+                    if coerced is not None:
+                        out["logo_watermark_on"] = coerced
 
         # HPD7 name-plate LED lives in the IoT FEATURE tree, not SWITCH 611
         # (#34): FEATURE_INFO["1"]["LightCtrl"]["NightLightEnable"]. When
