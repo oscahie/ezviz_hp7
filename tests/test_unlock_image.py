@@ -58,3 +58,16 @@ async def test_falls_back_to_the_unlock_log(hass):
     coordinator.data = {**_unlock(1, "https://x/1.jpg"), "unlock_log": log}
     entity._update_from_data()
     assert entity._url == "https://x/9.jpg"
+
+
+async def test_log_fallback_skips_calls(hass):
+    """A newer call in the log is not the last unlock."""
+    coordinator = MagicMock()
+    log = [
+        {"id": "c1", "kind": "call", "pic": "https://x/c1.jpg", "time_str": "2026-11-28 12:33:12"},
+        {"id": "m9", "kind": "unlock", "pic": "https://x/9.jpg", "time_str": "2026-11-27 13:13:37",
+         "who": "Card", "category": "unlock_rfid"},
+    ]
+    coordinator.data = {"unlock_log": log}
+    entity = Hp7UnlockImage(hass, coordinator, SERIAL, "HP7 Pro", MagicMock(data={}, options={}))
+    assert entity._url == "https://x/9.jpg"

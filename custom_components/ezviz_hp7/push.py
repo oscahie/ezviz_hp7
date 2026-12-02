@@ -235,6 +235,12 @@ class Hp7PushListener:
             "EZVIZ push (%s) for %s (pushType %s, alert %s), refreshing",
             self._mode, serial, message.get("pushType"), ext.get("alert_type_code"),
         )
+        is_call = message.get("soundType") in (2701, "2701") or "calling_id" in ext
+        if is_call or str(ext.get("alert_type_code")) in ("10242", "10243"):
+            # A call or unlock: the unlock log lists both.
+            self._hass.loop.call_soon_threadsafe(
+                self._coordinator.unlock_log_event_pushed, len(REFRESH_DELAYS)
+            )
         self._hass.loop.call_soon_threadsafe(self._schedule_refreshes)
 
     @callback
