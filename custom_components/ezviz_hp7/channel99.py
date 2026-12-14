@@ -52,6 +52,9 @@ _REGISTRATION = {
     "pushExtJson": '{"language":"","protoVer":"2"}',
 }
 _LOGIN = "/v3/users/login/v5"
+# App 7.6+: the password digest wrapped with the server's RSA key (#90).
+_LOGIN_V6 = "/v3/users/login/v6"
+_PUBLIC_KEY = "/v3/users/publickey"
 _REDIRECT = 1100
 _MFA_CODES = (6002, 6003)
 # Log in again before the long link reconnects with a session this old.
@@ -197,21 +200,39 @@ class Channel99Push:
         return self._worker.diagnostics() if self._worker else {"state": "idle"}
 
     # -- HTTP --------------------------------------------------------------
+    def _login_password(self) -> tuple[str, str]:
+        """login/v6 with the RSA-wrapped digest, login/v5 if no key is served.
+
+        Passwords set with app 7.6 or later are refused by login/v5 (1226).
+        """
+        from .pylocalapi.client import EzvizClient
+
+        digest = hashlib.md5(self._password.encode("utf-8")).hexdigest()
+        try:
+            key = self._request("GET", _PUBLIC_KEY).get("publicKey")
+            if isinstance(key, str) and key:
+                return _LOGIN_V6, EzvizClient._encrypt_login_password(key, digest)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("EZVIZ channel-99: no login public key (%s)", exc)
+        return _LOGIN, digest
+
     def _login(self) -> None:
+        endpoint, password = self._login_password()
         data = {
             "account": self._account,
-            "password": hashlib.md5(self._password.encode("utf-8")).hexdigest(),
+            "password": password,
             "featureCode": self._feature_code,
             "msgType": "0",
             "bizType": "",
             "cuName": base64.b64encode(b"Hassio").decode(),
             **_REGISTRATION,
         }
-        j = self._request("POST", _LOGIN, data=data)
+        j = self._request("POST", endpoint, data=data)
         code = (j.get("meta") or {}).get("code")
         if code == _REDIRECT and isinstance(j.get("loginArea"), dict):
             self._base = f"https://{j['loginArea']['apiDomain']}"
-            j = self._request("POST", _LOGIN, data=data)
+            endpoint, data["password"] = self._login_password()
+            j = self._request("POST", endpoint, data=data)
             code = (j.get("meta") or {}).get("code")
         if code in _MFA_CODES:
             raise Channel99Error(

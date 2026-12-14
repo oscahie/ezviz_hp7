@@ -71,6 +71,8 @@ from .api_endpoints import (
     API_ENDPOINT_IOT_FEATURE_PRODUCT_VOICE_CONFIG,
     API_ENDPOINT_IOT_VIRTUAL_BIND,
     API_ENDPOINT_LOGIN,
+    API_ENDPOINT_LOGIN_PUBLIC_KEY,
+    API_ENDPOINT_LOGIN_V6,
     API_ENDPOINT_LOGOUT,
     API_ENDPOINT_MANAGED_DEVICE_BASE,
     API_ENDPOINT_OFFLINE_NOTIFY,
@@ -535,15 +537,73 @@ class EzvizClient:
         self.mqtt_client: MQTTClient | None = None
         self._debug_request_counters: dict[str, int] = {}
 
+    def _fetch_login_public_key(self) -> str:
+        """Return the base64 X.509 RSA key the app uses to wrap the login password."""
+        try:
+            req = self._session.get(
+                url=f"https://{self._token['api_url']}{API_ENDPOINT_LOGIN_PUBLIC_KEY}",
+                allow_redirects=False,
+                timeout=self._timeout,
+            )
+            req.raise_for_status()
+            result = req.json()
+        except (requests.RequestException, ValueError) as err:
+            raise PyEzvizError(f"Login public key unavailable: {err}") from err
+        key = result.get("publicKey") if isinstance(result, dict) else None
+        code = (result.get("meta") or {}).get("code") if isinstance(result, dict) else None
+        if code != 200 or not isinstance(key, str) or not key:
+            raise PyEzvizError(f"Login public key unavailable (code={code})")
+        return key
+
+    @staticmethod
+    def _encrypt_login_password(
+        public_key: str, password_digest: str, *, now: float | None = None
+    ) -> str:
+        """Wrap the MD5 password digest like app 7.6.x: RSA/PKCS#1 v1.5 of ``digest,epoch``."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+        try:
+            key = serialization.load_der_public_key(
+                base64.b64decode(public_key, validate=True)
+            )
+        except ValueError as err:
+            raise PyEzvizError("Invalid login public key") from err
+        if not isinstance(key, rsa.RSAPublicKey):
+            raise PyEzvizError("Login public key is not RSA")
+        epoch = int(time.time() if now is None else now)
+        plain = f"{password_digest},{epoch}".encode()
+        return base64.b64encode(key.encrypt(plain, padding.PKCS1v15())).decode()
+
+    def _login_credentials(self) -> tuple[str, str | None]:
+        """Return the login endpoint and password field, preferring the app's v6 form.
+
+        App 7.6.x sends the MD5 digest wrapped with a server RSA key to login/v6;
+        accounts whose password was set after that change reject login/v5 with
+        1226. Keep v5 only as a fallback when the key cannot be obtained.
+        Ported from pyEzvizApi 28abae8 (#450).
+        """
+        if not self.password:
+            return API_ENDPOINT_LOGIN, self.password
+        try:
+            public_key = self._fetch_login_public_key()
+            return API_ENDPOINT_LOGIN_V6, self._encrypt_login_password(
+                public_key, self.password
+            )
+        except PyEzvizError as err:
+            _LOGGER.debug("Login public key unavailable, using legacy login: %s", err)
+            return API_ENDPOINT_LOGIN, self.password
+
     def _login(self, smscode: int | None = None) -> JsonDict:
         """Login to Ezviz API."""
         # Region code to url.
         if len(self._token["api_url"].split(".")) == 1:
             self._token["api_url"] = "apii" + self._token["api_url"] + ".ezvizlife.com"
 
+        endpoint, password = self._login_credentials()
         payload = {
             "account": self.account,
-            "password": self.password,
+            "password": password,
             "featureCode": FEATURE_CODE,
             "msgType": "3" if smscode else "0",
             "bizType": "TERMINAL_BIND" if smscode else "",
@@ -553,7 +613,7 @@ class EzvizClient:
 
         try:
             req = self._session.post(
-                url=f"https://{self._token['api_url']}{API_ENDPOINT_LOGIN}",
+                url=f"https://{self._token['api_url']}{endpoint}",
                 allow_redirects=False,
                 data=payload,
                 timeout=self._timeout,
@@ -615,6 +675,9 @@ class EzvizClient:
 
         if json_result["meta"]["code"] == 1015:
             raise PyEzvizError("The user is locked.")
+
+        if json_result["meta"]["code"] == 1226:
+            raise PyEzvizError("Incorrect username or password.")
 
         if json_result["meta"]["code"] == 6002:
             self.send_mfa_code()

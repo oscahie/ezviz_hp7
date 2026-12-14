@@ -27,16 +27,30 @@ def _client(replies, on_message=None, state=None):
         "someone@example.com", "secret", "api.example", state if state is not None else {},
         MagicMock(), on_message or MagicMock(),
     )
-    c._http.request = MagicMock(
-        side_effect=[SimpleNamespace(json=lambda r=r: r, status_code=200) for r in replies]
-    )
+    queue = list(replies)
+
+    def _reply(method, url, **kwargs):
+        # No RSA key served here: login falls back to v5 (login/v6 is
+        # covered in test_login_v6.py).
+        r = {} if url.endswith("/v3/users/publickey") else queue.pop(0)
+        return SimpleNamespace(json=lambda r=r: r, status_code=200)
+
+    c._http.request = MagicMock(side_effect=_reply)
     return c
+
+
+def _calls(c):
+    """HTTP calls other than the login public-key lookups."""
+    return [
+        call for call in c._http.request.call_args_list
+        if not call.args[1].endswith("/v3/users/publickey")
+    ]
 
 
 def test_login_uses_the_android_profile_and_registers_channel_99():
     c = _client([LOGIN_OK, SYSTEM_INFO, REGISTERED])
     c._login()
-    calls = c._http.request.call_args_list
+    calls = _calls(c)
     assert calls[0].args == ("POST", "https://api.example/v3/users/login/v5")
     data = calls[0].kwargs["data"]
     assert data["pushRegisterJson"] == '[{"channel":99}]'
@@ -53,7 +67,7 @@ def test_login_follows_the_region_redirect():
     redirect = {"meta": {"code": 1100}, "loginArea": {"apiDomain": "apiieu.example"}}
     c = _client([redirect, LOGIN_OK, SYSTEM_INFO, REGISTERED])
     c._login()
-    assert c._http.request.call_args_list[1].args[1] == "https://apiieu.example/v3/users/login/v5"
+    assert _calls(c)[1].args[1] == "https://apiieu.example/v3/users/login/v5"
 
 
 @pytest.mark.parametrize(
