@@ -30,15 +30,31 @@
         "data": {
           "sms_code": "SMS code"
         }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to EZVIZ again",
+        "description": "EZVIZ asks to sign in again to account **{username}**. The password is only used to sign in and is not stored.",
+        "data": {
+          "password": "EZVIZ account password"
+        }
+      },
+      "channel99_code": {
+        "title": "Verification code for doorbell calls",
+        "description": "Doorbell calls use a second EZVIZ login, as the mobile app does. Enter the code EZVIZ just sent for it.",
+        "data": {
+          "sms_code": "Verification code"
+        }
       }
     },
     "error": {
       "auth": "Login failed. Check credentials/region.",
-      "invalid_sms": "Invalid SMS code, please retry."
+      "invalid_sms": "Invalid SMS code, please retry.",
+      "cannot_connect": "Cannot connect to EZVIZ."
     },
     "abort": {
       "no_devices": "No devices found in account.",
-      "already_configured": "Device is already configured"
+      "already_configured": "Device is already configured",
+      "reauth_successful": "Signed in again."
     }
   },
   "entity": {
@@ -388,7 +404,7 @@
     },
     "channel99_unavailable": {
       "title": "Doorbell calls via polling only ({serial})",
-      "description": "Home Assistant could not use EZVIZ's \"channel 99\" push for {serial} ({reason}). Channel 99 is the link the mobile app gets doorbell calls on; without it, unlocks still arrive by the regular push but rings are only seen by polling, up to 15 s late.\n\nCommon causes: the account asks for a verification code when logging in from a new phone, or the password changed. Log in to the EZVIZ app with this account once, then reload the integration. It is retried automatically every few hours."
+      "description": "Home Assistant could not use EZVIZ's \"channel 99\" push for {serial} ({reason}). Channel 99 is the link the mobile app gets doorbell calls on; without it, unlocks still arrive by the regular push but rings are only seen by polling, up to 15 s late.\n\nHome Assistant asks to sign in again to EZVIZ (the password is not stored): do it from the integration page to get calls back."
     },
     "verification_code_missing": {
       "title": "Verification code missing for {serial}",

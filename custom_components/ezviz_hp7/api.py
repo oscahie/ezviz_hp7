@@ -91,6 +91,8 @@ class Hp7Api:
         self._client: EzvizClient | None = None
         # Monotonic deadline gating the tokenless re-login in ensure_client.
         self._token_relogin_after: float = 0.0
+        # Set by force_relogin when only a new login (password) can help.
+        self.auth_required = False
         self._url = REGION_URLS.get(region, REGION_URLS["eu"])
         self.supports_door = True
         self.supports_gate = True
@@ -190,6 +192,18 @@ class Hp7Api:
 
 
     @property
+    def current_token(self) -> dict[str, Any] | None:
+        """The live token, including the ids rotated by session refreshes.
+
+        ``token`` is the one captured at login; pylocalapi rotates
+        ``session_id``/``rf_session_id`` on every refresh, so persisting
+        ``token`` would keep a refresh id EZVIZ no longer accepts.
+        """
+        client = self._client
+        live = getattr(client, "_token", None) if client is not None else None
+        return live if isinstance(live, dict) else self._token
+
+    @property
     def token(self) -> dict[str, Any] | None:
         """Get the current authentication token.
 
@@ -270,35 +284,43 @@ class Hp7Api:
         failing every poll until HA restarts. The coordinator calls this once
         after a sustained cloud-failure streak to self-heal a dead token.
         Returns True if re-login succeeded.
+
+        Without a stored password the live token is kept and the new client
+        renews it; if EZVIZ refuses, the coordinator asks to re-authenticate.
         """
+        live = self.current_token
         self._client = None
-        self._token = None
+        self._token = None if self._password else live
+        self.auth_required = False
         try:
             self.ensure_client()
+            if not self._password and self._client is not None:
+                self._token = self._client.login()  # refresh the live token
             return self._client is not None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("EZVIZ HP7: forced re-login failed: %s", exc)
+            self.auth_required = is_auth_required(exc)
             return False
 
     def start_channel99(
         self,
+        session: dict[str, Any] | None,
         state: dict[str, Any],
         save_state: Any,
         on_message: Any,
     ) -> Any:
         """Start the channel-99 long link (calls + alarms) and return it.
 
-        Uses its own Android-profile login with the stored password, so the
-        main session is untouched. Raises ``Channel99Error`` (or a network
-        error) when the account can't use it. Blocking; run in an executor.
+        Runs on the Android-profile session made by the config flow
+        (``channel99.login_session``), so the main session is untouched.
+        Raises ``Channel99Error`` (or a network error) when it can't.
+        Blocking; run in an executor.
         """
-        from .channel99 import Channel99Error, Channel99Push
+        from .channel99 import Channel99Push
 
-        if not self._username or not self._password:
-            raise Channel99Error("no stored password for the app-profile login")
         host = (self._token or {}).get("api_url") or self._url
         push = Channel99Push(
-            self._username, self._password, host, state, save_state, on_message
+            self._username, host, session, state, save_state, on_message
         )
         try:
             push.start()
@@ -358,11 +380,14 @@ class Hp7Api:
             # login through the code-aware path.
             from .pylocalapi.client import EzvizClient
 
+            # Start from a clean token: a stale refresh id would make
+            # pylocalapi refresh first, get 403 and log in again *without*
+            # the code, i.e. ask for yet another code.
             self._client = EzvizClient(
                 account=self._username,
                 password=self._password,
                 url=self._url,
-                token=self._token,
+                token=None,
             )
             self._login_and_store_token(sms_code=sms_code)
             return True
@@ -1917,3 +1942,17 @@ class Hp7Api:
         except (KeyError, AttributeError, ValueError, TypeError, RequestException) as exc:
             _LOGGER.warning("Failed to get device status for %s: %s", serial, exc)
             return {}
+
+
+def is_auth_required(exc: BaseException) -> bool:
+    """Whether only a new login (password, maybe a code) can fix ``exc``.
+
+    EZVIZ wants a verification code, or the session can't be renewed and no
+    password is stored to log in again.
+    """
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, EzvizAuthVerificationCode) or "password required" in str(seen):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False

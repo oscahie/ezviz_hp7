@@ -30,15 +30,31 @@
         "data": {
           "sms_code": "Code SMS"
         }
+      },
+      "reauth_confirm": {
+        "title": "Se reconnecter à EZVIZ",
+        "description": "EZVIZ demande de se reconnecter au compte **{username}**. Le mot de passe ne sert qu'à la connexion et n'est pas conservé.",
+        "data": {
+          "password": "Mot de passe du compte EZVIZ"
+        }
+      },
+      "channel99_code": {
+        "title": "Code de vérification pour les appels",
+        "description": "Les appels de l'interphone passent par une seconde connexion EZVIZ, comme l'application mobile. Saisissez le code qu'EZVIZ vient d'envoyer pour celle-ci.",
+        "data": {
+          "sms_code": "Code de vérification"
+        }
       }
     },
     "error": {
       "auth": "Échec d'authentification. Vérifiez identifiants/région.",
-      "invalid_sms": "Code SMS invalide, réessayez."
+      "invalid_sms": "Code SMS invalide, réessayez.",
+      "cannot_connect": "Impossible de joindre EZVIZ."
     },
     "abort": {
       "no_devices": "Pas d'équiquement trouvé sur ce compte.",
-      "already_configured": "Équipement déjà configuré"
+      "already_configured": "Équipement déjà configuré",
+      "reauth_successful": "Reconnexion réussie."
     }
   },
   "entity": {
@@ -330,7 +346,7 @@
     },
     "channel99_unavailable": {
       "title": "Doorbell calls via polling only ({serial})",
-      "description": "Home Assistant could not use EZVIZ's \"channel 99\" push for {serial} ({reason}). Channel 99 is the link the mobile app gets doorbell calls on; without it, unlocks still arrive by the regular push but rings are only seen by polling, up to 15 s late.\n\nCommon causes: the account asks for a verification code when logging in from a new phone, or the password changed. Log in to the EZVIZ app with this account once, then reload the integration. It is retried automatically every few hours."
+      "description": "Home Assistant could not use EZVIZ's \"channel 99\" push for {serial} ({reason}). Channel 99 is the link the mobile app gets doorbell calls on; without it, unlocks still arrive by the regular push but rings are only seen by polling, up to 15 s late.\n\nHome Assistant asks to sign in again to EZVIZ (the password is not stored): do it from the integration page to get calls back."
     },
     "verification_code_missing": {
       "title": "Code de vérification manquant pour {serial}",

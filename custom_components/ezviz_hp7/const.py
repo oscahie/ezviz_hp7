@@ -11,6 +11,8 @@ CONF_MONITOR_SERIAL = "monitor_serial"
 # ChimeMusic (ring on/off, volume, ringtones); nothing else, no push.
 CONF_OWNER_USERNAME = "monitor_owner_username"
 CONF_OWNER_PASSWORD = "monitor_owner_password"
+# App-profile session channel 99 runs on (channel99.login_session).
+CONF_CHANNEL99_SESSION = "channel99_session"
 # Fix the local TCP port the live-stream relay listens on. Default = 0 means
 # "pick a free port at startup"; set a constant value (e.g. 8554) so external
 # tools like go2rtc, mediamtx or Frigate can keep a stable URL across HA

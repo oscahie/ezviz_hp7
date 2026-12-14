@@ -20,23 +20,38 @@ LOGIN_OK = {
 }
 SYSTEM_INFO = {"systemConfigInfo": {"pushDasDomain": "das.example", "pushDasPort": 8777}}
 REGISTERED = {"meta": {"code": 200}}
+SESSION = {"session_id": "session-1", "user_id": "user-1", "api_host": "api.example"}
 
 
-def _client(replies, on_message=None, state=None):
+def _client(replies, on_message=None, state=None, session=None):
     c = Channel99Push(
-        "someone@example.com", "secret", "api.example", state if state is not None else {},
-        MagicMock(), on_message or MagicMock(),
+        "someone@example.com", "api.example", session,
+        state if state is not None else {}, MagicMock(), on_message or MagicMock(),
     )
-    c._http.request = MagicMock(
-        side_effect=[SimpleNamespace(json=lambda r=r: r, status_code=200) for r in replies]
-    )
+    queue = list(replies)
+
+    def _reply(method, url, **kwargs):
+        # No RSA key served here: login falls back to v5 (login/v6 is
+        # covered in test_login_v6.py).
+        r = {} if url.endswith("/v3/users/publickey") else queue.pop(0)
+        return SimpleNamespace(json=lambda r=r: r, status_code=200)
+
+    c._http.request = MagicMock(side_effect=_reply)
     return c
+
+
+def _calls(c):
+    """HTTP calls other than the login public-key lookups."""
+    return [
+        call for call in c._http.request.call_args_list
+        if not call.args[1].endswith("/v3/users/publickey")
+    ]
 
 
 def test_login_uses_the_android_profile_and_registers_channel_99():
     c = _client([LOGIN_OK, SYSTEM_INFO, REGISTERED])
-    c._login()
-    calls = c._http.request.call_args_list
+    c._login("secret")
+    calls = _calls(c)
     assert calls[0].args == ("POST", "https://api.example/v3/users/login/v5")
     data = calls[0].kwargs["data"]
     assert data["pushRegisterJson"] == '[{"channel":99}]'
@@ -52,14 +67,14 @@ def test_login_uses_the_android_profile_and_registers_channel_99():
 def test_login_follows_the_region_redirect():
     redirect = {"meta": {"code": 1100}, "loginArea": {"apiDomain": "apiieu.example"}}
     c = _client([redirect, LOGIN_OK, SYSTEM_INFO, REGISTERED])
-    c._login()
-    assert c._http.request.call_args_list[1].args[1] == "https://apiieu.example/v3/users/login/v5"
+    c._login("secret")
+    assert _calls(c)[1].args[1] == "https://apiieu.example/v3/users/login/v5"
 
 
 @pytest.mark.parametrize(
     "replies",
     [
-        [{"meta": {"code": 6002}}],  # MFA for the new terminal
+        [{"meta": {"code": 6002}}, REGISTERED],  # MFA: code sent
         [{"meta": {"code": 1013}}],  # wrong password
         [LOGIN_OK, SYSTEM_INFO, {"meta": {"code": 403}}],  # registration refused
         [LOGIN_OK, {"systemConfigInfo": {}}],  # no LBS host
@@ -67,7 +82,7 @@ def test_login_follows_the_region_redirect():
 )
 def test_login_problems_raise_channel99_error(replies):
     with pytest.raises(Channel99Error):
-        _client(replies)._login()
+        _client(replies)._login("secret")
 
 
 def test_feature_code_differs_from_the_main_client_per_account():
@@ -134,9 +149,45 @@ def test_saved_keys_are_wrapped_with_the_user_id():
     c._save_state.assert_called_once_with({"user_id": "user-1", "keys": {"device_id": "abc"}})
 
 
+def test_code_request_sends_a_code_then_logs_in_with_it():
+    c = _client([{"meta": {"code": 6002}}, REGISTERED])
+    with pytest.raises(channel99.Channel99CodeRequired):
+        c._login("secret")
+    assert _calls(c)[1].args[1] == "https://api.example/v3/sms/nologin/checkcode"
+    c = _client([LOGIN_OK, SYSTEM_INFO, REGISTERED])
+    c._login("secret", "123456")
+    data = _calls(c)[0].kwargs["data"]
+    assert (data["smsCode"], data["msgType"], data["bizType"]) == (
+        "123456", "3", "TERMINAL_BIND")
+
+
+def test_login_session_returns_what_start_needs(monkeypatch):
+    def _reply(method, url, **kwargs):
+        r = {} if url.endswith("/publickey") else replies.pop(0)
+        return SimpleNamespace(json=lambda r=r: r, status_code=200)
+
+    replies = [LOGIN_OK, SYSTEM_INFO, REGISTERED]
+    monkeypatch.setattr(channel99.requests.Session, "request", lambda self, *a, **k: _reply(*a, **k))
+    assert channel99.login_session("someone@example.com", "secret", "api.example") == SESSION
+
+
+def test_start_without_a_session_asks_for_a_login():
+    with pytest.raises(Channel99Error):
+        _client([]).start()
+
+
+def test_start_resumes_the_session_without_a_login(monkeypatch):
+    c = _client([SYSTEM_INFO, REGISTERED], session=SESSION)
+    monkeypatch.setattr(channel99, "PushWorker", MagicMock())
+    c.start()
+    calls = _calls(c)
+    assert [call.args[0] for call in calls] == ["GET", "PUT"]
+    assert c._http.headers["sessionId"] == "session-1"
+
+
 def test_keys_of_another_account_are_dropped_on_start(monkeypatch):
     state = {"user_id": "someone-else", "keys": {"device_id": "old"}}
-    c = _client([LOGIN_OK, SYSTEM_INFO, REGISTERED], state=state)
+    c = _client([SYSTEM_INFO, REGISTERED], state=state, session=SESSION)
     worker = MagicMock()
     monkeypatch.setattr(channel99, "PushWorker", MagicMock(return_value=worker))
     c.start()
@@ -149,7 +200,10 @@ def _coordinator():
     coord = MagicMock()
     coord.serial = SERIAL
     coord.monitor_serial = None
-    coord.config_entry = SimpleNamespace(entry_id="entry-1")
+    coord.config_entry = SimpleNamespace(
+        entry_id="entry-1", data={"channel99_session": SESSION},
+        async_start_reauth=MagicMock(),
+    )
     return coord
 
 
@@ -168,13 +222,28 @@ async def test_listener_prefers_channel_99(hass):
 
 async def test_listener_falls_back_to_legacy_push_and_raises_an_issue(hass):
     api = MagicMock()
-    api.start_channel99.side_effect = Channel99Error("login asks for a verification code")
-    listener = push.Hp7PushListener(hass, api, _coordinator())
+    api.start_channel99.side_effect = Channel99Error("registration rejected")
+    coordinator = _coordinator()
+    listener = push.Hp7PushListener(hass, api, coordinator)
     await listener.async_start()
     assert listener.mode == "legacy"
     api.start_push.assert_called_once()
+    assert api.start_channel99.call_args.args[0] == SESSION
+    coordinator.config_entry.async_start_reauth.assert_called_once()
     issue = ir.async_get(hass).async_get_issue(DOMAIN, f"channel99_unavailable_{SERIAL}")
     assert issue is not None and issue.translation_key == "channel99_unavailable"
+    await listener.async_stop()
+
+
+async def test_no_session_raises_an_issue_but_no_reauth(hass):
+    api = MagicMock()
+    api.start_channel99.side_effect = Channel99Error("no channel-99 session")
+    coordinator = _coordinator()
+    coordinator.config_entry.data = {}
+    listener = push.Hp7PushListener(hass, api, coordinator)
+    await listener.async_start()
+    assert listener.mode == "legacy"
+    coordinator.config_entry.async_start_reauth.assert_not_called()
     await listener.async_stop()
 
 
@@ -188,7 +257,9 @@ async def test_listener_switches_to_legacy_when_channel_99_gives_up(hass):
     await listener._async_check_channel99()
     assert listener.mode == "channel99"  # healthy: nothing happens
     ch99.failed = True
+    coordinator = listener._coordinator
     await listener._async_check_channel99()
+    coordinator.config_entry.async_start_reauth.assert_called_once()
     ch99.stop.assert_called_once()
     assert listener.mode == "legacy"
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"channel99_unavailable_{SERIAL}")

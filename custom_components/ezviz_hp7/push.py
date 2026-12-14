@@ -12,8 +12,9 @@ Two transports, one at a time:
 * channel 99 (preferred) - the long link the mobile app uses. Carries
   doorbell calls as well as unlocks and detections.
 * legacy MQTT push - unlocks and detections only, never calls. Used when
-  channel 99 can't start (no stored password, MFA demanded for the app
-  profile, registration refused) or stops for good; a repair issue says so.
+  channel 99 can't start (no session, registration refused) or stops for
+  good; a repair issue says so and re-authentication is requested, since
+  only a new login (the password is not stored) gives a new session.
 """
 from __future__ import annotations
 
@@ -27,7 +28,8 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .channel99 import Channel99Error
+from .const import CONF_CHANNEL99_SESSION, DOMAIN
 
 if TYPE_CHECKING:
     from .api import Hp7Api
@@ -45,6 +47,11 @@ HEALTH_CHECK = timedelta(seconds=60)
 # After falling back, try channel 99 again this much later.
 CHANNEL99_RETRY_SEC = 6 * 3600
 _SAVE_TIMEOUT = 30
+
+
+def channel99_store(hass: HomeAssistant, entry_id: str) -> Store:
+    """The long-link keys of an entry (cleared when its session changes)."""
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.channel99", private=True)
 
 
 class Hp7PushListener:
@@ -66,9 +73,7 @@ class Hp7PushListener:
         self._serials = {s for s in (serial, serial.split("-")[0], *monitors) if s}
         entry = getattr(coordinator, "config_entry", None)
         entry_id = getattr(entry, "entry_id", None) or serial
-        self._store: Store = Store(
-            hass, 1, f"{DOMAIN}.{entry_id}.channel99", private=True
-        )
+        self._store: Store = channel99_store(hass, entry_id)
         self._issue_id = f"channel99_unavailable_{serial}"
         self._push: Any = None
         self._mode: str | None = None  # "channel99" | "legacy"
@@ -97,10 +102,23 @@ class Hp7PushListener:
         state = await self._store.async_load() or {}
         if not isinstance(state, dict):
             state = {}
+        entry = getattr(self._coordinator, "config_entry", None)
+        session = entry.data.get(CONF_CHANNEL99_SESSION) if entry else None
         try:
             push = await self._hass.async_add_executor_job(
-                self._api.start_channel99, state, self._save_state, self._on_message
+                self._api.start_channel99,
+                session, state, self._save_state, self._on_message,
             )
+        except Channel99Error as exc:
+            _LOGGER.warning(
+                "EZVIZ channel-99 push unavailable for %s (%s); doorbell calls "
+                "fall back to polling until re-authentication",
+                self._coordinator.serial, exc,
+            )
+            self._raise_issue(str(exc))
+            if session:  # it expired; none means the login itself failed
+                self._request_reauth()
+            return False
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
                 "EZVIZ channel-99 push unavailable for %s (%s); doorbell calls "
@@ -160,6 +178,7 @@ class Hp7PushListener:
             self._coordinator.serial, push.diagnostics().get("fatal_error_type"),
         )
         self._raise_issue("the long link stopped")
+        self._request_reauth()
         await self.async_stop_push()
         await self._async_start_legacy()
 
@@ -199,6 +218,13 @@ class Hp7PushListener:
                 await self._hass.async_add_executor_job(push.stop)
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("EZVIZ push stop ignored: %s", exc)
+
+    @callback
+    def _request_reauth(self) -> None:
+        """Only a new login gives channel 99 a new session."""
+        entry = getattr(self._coordinator, "config_entry", None)
+        if entry is not None:
+            entry.async_start_reauth(self._hass)
 
     @callback
     def _raise_issue(self, reason: str) -> None:

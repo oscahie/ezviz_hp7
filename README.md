@@ -144,6 +144,8 @@ Remove unused devices to free at least one slot.
 
 The integration logs in through the EZVIZ API, lists every paired device on the account and lets you pick the HP7 / CP7 serial.
 
+The password is not stored: the integration keeps the EZVIZ sessions and asks you to sign in again when EZVIZ ends them. Doorbell calls use a second login, as the app does, which may ask for its own verification code.
+
 ---
 
 ## 🛠 Usage

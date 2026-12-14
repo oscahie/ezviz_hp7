@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult, section
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
@@ -18,7 +20,9 @@ from homeassistant.helpers.selector import (
 )
 
 from .api import Hp7Api
+from .channel99 import Channel99CodeRequired, Channel99Error, login_session
 from .const import (
+    CONF_CHANNEL99_SESSION,
     DOMAIN,
     CONF_REGION,
     CONF_SERIAL,
@@ -46,6 +50,7 @@ from .const import (
     STREAM_QUALITIES,
 )
 from .pylocalapi.exceptions import EzvizAuthVerificationCode
+from .push import channel99_store
 
 CONF_SMS_CODE = "sms_code"
 
@@ -136,6 +141,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._device_options: dict[str, str] | None = None
         self._serial_to_unique: dict[str, str] | None = None
         self._pending_api: Hp7Api | None = None  # set during 2FA flow
+        self._reauth_entry: config_entries.ConfigEntry | None = None
+        # Channel 99 needs its own (app-profile) login, done while the
+        # password is at hand; it may ask for a code of its own.
+        self._channel99_tried = False
+        self._channel99_code: str | None = None
+        self._channel99_host = ""
+        self._after_channel99: Callable[[], Awaitable[FlowResult]] | None = None
+        self._main_api: Hp7Api | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -189,6 +202,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Branch to pick-serial or enter-serial after a successful login."""
         if api.token:
             user_input["token"] = api.token
+        if not self._channel99_tried:
+            self._cached_creds = user_input
+            return await self._async_channel99_login(
+                api, lambda: self._post_login(api, user_input)
+            )
 
         devices: dict[str, dict[str, Any]] = {}
         try:
@@ -281,7 +299,130 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
         self._pending_api = None
+        if self._reauth_entry is not None:
+            return await self._async_finish_reauth(api)
         return await self._post_login(api, self._cached_creds)
+
+    # ---- Channel 99 --------------------------------------------------------
+
+    async def _async_channel99_login(
+        self, api: Hp7Api, then: Callable[[], Awaitable[FlowResult]]
+    ) -> FlowResult:
+        """App-profile login for channel 99; the session goes in the entry.
+
+        Without it the integration still works, doorbell calls just arrive by
+        polling; the push listener then asks for re-authentication.
+        """
+        self._channel99_tried = True
+        self._main_api = api
+        creds = self._cached_creds or {}
+        self._channel99_host = self._channel99_host or str(
+            (api.token or {}).get("api_url") or api._url
+        )
+        try:
+            creds[CONF_CHANNEL99_SESSION] = await self.hass.async_add_executor_job(
+                login_session,
+                creds["username"],
+                creds["password"],
+                self._channel99_host,
+                self._channel99_code,
+            )
+        except Channel99CodeRequired:
+            self._after_channel99 = then
+            return self.async_show_form(step_id="channel99_code", data_schema=SMS_SCHEMA)
+        except Channel99Error as exc:
+            if self._channel99_code:
+                return self.async_show_form(
+                    step_id="channel99_code",
+                    data_schema=SMS_SCHEMA,
+                    errors={"base": "invalid_sms"},
+                )
+            _LOGGER.warning("EZVIZ channel-99 login failed: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("EZVIZ channel-99 login failed: %s", exc)
+        return await then()
+
+    async def async_step_channel99_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """The code EZVIZ sent for the channel-99 (app-profile) login."""
+        if user_input is None or self._after_channel99 is None:
+            return self.async_show_form(step_id="channel99_code", data_schema=SMS_SCHEMA)
+        self._channel99_code = str(user_input.get(CONF_SMS_CODE, "")).strip()
+        then = self._after_channel99
+        assert self._main_api is not None
+        return await self._async_channel99_login(self._main_api, then)
+
+    # ---- Re-authentication -------------------------------------------------
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> FlowResult:
+        """EZVIZ wants a new login (session expired, code asked)."""
+        self._reauth_entry = self._get_reauth_entry()
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask for the account password; it only lives in this flow."""
+        entry = self._reauth_entry
+        assert entry is not None
+        schema = vol.Schema({vol.Required("password"): str})
+        placeholders = {"username": entry.data["username"]}
+        if user_input is None:
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                data_schema=schema,
+                description_placeholders=placeholders,
+            )
+        password = str(user_input["password"])
+        self._cached_creds = {**entry.data, "password": password}
+        api = Hp7Api(entry.data["username"], password, entry.data[CONF_REGION])
+        try:
+            await self.hass.async_add_executor_job(api.login)
+        except EzvizAuthVerificationCode:
+            self._pending_api = api
+            return await self.async_step_sms()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.error("EZVIZ HP7 re-authentication failed: %s", exc)
+            return self.async_show_form(
+                step_id="reauth_confirm",
+                data_schema=schema,
+                description_placeholders=placeholders,
+                errors={"base": "auth" if "ncorrect" in str(exc) else "cannot_connect"},
+            )
+        return await self._async_finish_reauth(api)
+
+    async def _async_finish_reauth(self, api: Hp7Api) -> FlowResult:
+        """Channel-99 login, then store both sessions (not the password)."""
+        entry = self._reauth_entry
+        assert entry is not None
+        if not self._channel99_tried:
+            return await self._async_channel99_login(
+                api, lambda: self._async_finish_reauth(api)
+            )
+        token = api.current_token
+        await Store(self.hass, 1, f"{DOMAIN}.token.{entry.entry_id}").async_save(
+            {"token": dict(token or {})}
+        )
+        data = {
+            k: v for k, v in entry.data.items()
+            if k not in ("password", CONF_CHANNEL99_SESSION)
+        }
+        data["token"] = token
+        session = (self._cached_creds or {}).get(CONF_CHANNEL99_SESSION)
+        if session:
+            data[CONF_CHANNEL99_SESSION] = session
+            # Long-link keys belong to the previous session.
+            await channel99_store(self.hass, entry.entry_id).async_remove()
+        return self.async_update_reload_and_abort(entry, data=data)
+
+    def _creds_to_store(self) -> dict[str, Any]:
+        """Entry data from the login steps, without the account password."""
+        return {
+            k: v for k, v in (self._cached_creds or {}).items() if k != "password"
+        }
 
     async def async_step_pick_serial(
         self, user_input: dict[str, Any] | None = None
@@ -319,7 +460,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(unique_id or serial)
         self._abort_if_unique_id_configured()
 
-        data = {**(self._cached_creds or {}), CONF_SERIAL: serial}
+        data = {**self._creds_to_store(), CONF_SERIAL: serial}
         title = f"EZVIZ HP7 ({serial})"
         return self.async_create_entry(title=title, data=data)
 
@@ -346,7 +487,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(serial)
         self._abort_if_unique_id_configured()
 
-        data = {**(self._cached_creds or {}), CONF_SERIAL: serial}
+        data = {**self._creds_to_store(), CONF_SERIAL: serial}
         title = f"EZVIZ HP7 ({serial})"
         return self.async_create_entry(title=title, data=data)
 

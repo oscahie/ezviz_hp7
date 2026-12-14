@@ -7,6 +7,7 @@ import time
 from datetime import timedelta
 from typing import Any, TYPE_CHECKING
 
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
@@ -290,7 +291,10 @@ class Hp7Coordinator(DataUpdateCoordinator):
                     "EZVIZ cloud failing for %d cycles — forcing re-login",
                     self._fail_streak,
                 )
-                await self.hass.async_add_executor_job(self.api.force_relogin)
+                ok = await self.hass.async_add_executor_job(self.api.force_relogin)
+                if not ok and getattr(self.api, "auth_required", False) is True:
+                    # The password is not stored: ask the user to sign in.
+                    raise ConfigEntryAuthFailed("EZVIZ session can't be renewed")
             # Sustained outage (or no prior data): mark entities unavailable.
             raise UpdateFailed(f"EZVIZ cloud fetch failed: {failure}")
 
