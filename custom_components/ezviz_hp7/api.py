@@ -190,6 +190,18 @@ class Hp7Api:
 
 
     @property
+    def current_token(self) -> dict[str, Any] | None:
+        """The live token, including the ids rotated by session refreshes.
+
+        ``token`` is the one captured at login; pylocalapi rotates
+        ``session_id``/``rf_session_id`` on every refresh, so persisting
+        ``token`` would keep a refresh id EZVIZ no longer accepts.
+        """
+        client = self._client
+        live = getattr(client, "_token", None) if client is not None else None
+        return live if isinstance(live, dict) else self._token
+
+    @property
     def token(self) -> dict[str, Any] | None:
         """Get the current authentication token.
 

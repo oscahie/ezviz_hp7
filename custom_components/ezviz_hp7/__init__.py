@@ -60,6 +60,27 @@ def _local_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return Store(hass, 1, f"{DOMAIN}.local.{entry.entry_id}")
 
 
+def _token_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    """The last session token EZVIZ handed out (ids rotate on each refresh)."""
+    return Store(hass, 1, f"{DOMAIN}.token.{entry.entry_id}")
+
+
+async def _async_load_token(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> dict[str, Any] | None:
+    """The persisted token, else the one captured when the entry was made.
+
+    The token in the entry goes stale: EZVIZ rotates the session and refresh
+    ids on every refresh, so after a restart the old refresh id is refused
+    and a full login follows, which on accounts with 2FA sends a new code at
+    every start (and, after a few, EZVIZ throttles the account: code 1041).
+    """
+    saved = await _token_store(hass, entry).async_load()
+    if isinstance(saved, dict) and isinstance(saved.get("token"), dict):
+        return saved["token"]
+    return entry.data.get("token")
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up EZVIZ HP7 from a config entry.
     
@@ -77,7 +98,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     password: str = entry.data["password"]
     region: str = entry.data["region"]
     serial: str = entry.data["serial"]
-    token: dict[str, Any] | None = entry.data.get("token")
+    token: dict[str, Any] | None = await _async_load_token(hass, entry)
     monitor_serial_raw = entry.options.get(
         CONF_MONITOR_SERIAL, entry.data.get(CONF_MONITOR_SERIAL)
     )
@@ -283,6 +304,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
+    token_store = _token_store(hass, entry)
+
+    async def _save_token(*_: Any) -> None:
+        """Persist the live token when a refresh rotated its ids."""
+        current = api.current_token
+        if not isinstance(current, dict) or not current.get("rf_session_id"):
+            return
+        stored = await token_store.async_load()
+        if not isinstance(stored, dict) or stored.get("token") != current:
+            await token_store.async_save({"token": dict(current)})
+            _LOGGER.debug("EZVIZ HP7: persisted the rotated session token")
+
+    await _save_token()
+    entry.async_on_unload(
+        async_track_time_interval(hass, _save_token, timedelta(minutes=5))
+    )
+    entry.async_on_unload(lambda: hass.async_create_task(_save_token()))
+
     # The cloud answers: forget an earlier "started without the cloud"
     # notice, and remember what a start without it would need.
     ir.async_delete_issue(hass, DOMAIN, f"{CLOUD_OFFLINE_ISSUE}{entry.entry_id}")
@@ -376,7 +415,7 @@ async def _async_setup_offline(
         try:
             probe = Hp7Api(
                 entry.data["username"], entry.data["password"],
-                entry.data["region"], token=entry.data.get("token"),
+                entry.data["region"], token=await _async_load_token(hass, entry),
             )
             await hass.async_add_executor_job(probe.login)
             await hass.async_add_executor_job(probe.close)
