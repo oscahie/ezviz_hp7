@@ -1216,6 +1216,15 @@ class Hp7StreamRelay:
                 else:
                     self._gop_buf.extend(chunk)
 
+    def _opens_on_keyframe(self, gop: List[bytes]) -> bool:
+        """Whether a new client's feed starts on a keyframe.
+
+        A preloaded GOP does, parameter sets included. A port-8000 client
+        with no GOP is held back until the next keyframe. Either way the
+        relay ffmpeg can stop probing early.
+        """
+        return bool(gop) or self._stream_source == "local_sdk"
+
     def _gop_snapshot(self) -> List[bytes]:
         """Return a decodable GOP prefix as queue-sized chunks (#51).
 
@@ -2252,10 +2261,7 @@ class Hp7StreamRelay:
         # feed; a queue.Full mid-preload truncates the replay and the viewer
         # just falls back to waiting for the next keyframe.
         gop = self._gop_snapshot()
-        # A port-8000 client with no GOP to preload is held back until the
-        # next keyframe (see below), so its relay ffmpeg can stop probing
-        # early.
-        starts_on_keyframe = self._stream_source == "local_sdk" and not gop
+        starts_on_keyframe = self._opens_on_keyframe(gop)
         if lan:
             for chunk in gop:
                 try:
@@ -2758,10 +2764,11 @@ class Hp7LiveCamera(Camera):
                 # analyzeduration to 0, so ffmpeg gave up on HEVC before the
                 # parameter sets ("unspecified size") and every snapshot
                 # failed after the 10 s timeout, holding a 4K session open.
-                # 2 s is enough once the relay has replayed its cached GOP
-                # (the usual case); HA aborts camera images after 10 s.
+                # With a cached GOP the relay opens on a keyframe and 0.1 s
+                # is enough; without one, leave time for the next keyframe.
+                # HA aborts camera images after 10 s.
                 "-analyzeduration",
-                "2000000",
+                "100000" if self._relay._gop_snapshot() else "2000000",
                 "-probesize",
                 "10000000",
                 "-f",
