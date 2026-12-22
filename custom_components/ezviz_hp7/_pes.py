@@ -335,3 +335,53 @@ class PsReplayFilter:
             pos = end
         del buf[:pos]
         return bytes(out)
+
+
+class PsMapTracker:
+    """Remember the last Program Stream Map seen in an MPEG-PS bytestream.
+
+    The map declares the audio as AAC, but it only comes with keyframes.
+    ffmpeg takes the audio for MP2 when it meets it before the map, and then
+    cannot decode it, so each client's stream has to open with the map.
+    """
+
+    _MARK = b"\x00\x00\x01\xbc"
+    _MAX = 1024
+    _AAC_ADTS = 0x0F
+
+    def __init__(self) -> None:
+        self._tail = b""
+        self.psm = b""
+
+    def feed(self, data: bytes) -> None:
+        """Look for a complete map in ``data``, across chunk boundaries."""
+        data = self._tail + data
+        self._tail = data[-3:]
+        i = data.find(self._MARK)
+        while i >= 0:
+            if len(data) < i + 6:
+                self._tail = data[i:]
+                return
+            end = i + 6 + ((data[i + 4] << 8) | data[i + 5])
+            if end - i <= self._MAX:
+                if len(data) < end:
+                    self._tail = data[i:]
+                    return
+                if self._declares_aac(data[i:end]):
+                    self.psm = data[i:end]
+            i = data.find(self._MARK, i + 4)
+
+    def _declares_aac(self, psm: bytes) -> bool:
+        """True for a well-formed map whose audio stream is ADTS AAC."""
+        aac = False
+        try:
+            pos = 10 + ((psm[8] << 8) | psm[9])
+            stop = pos + 2 + ((psm[pos] << 8) | psm[pos + 1])
+            pos += 2
+            while pos < stop:
+                if 0xC0 <= psm[pos + 1] <= 0xDF:
+                    aac = psm[pos] == self._AAC_ADTS
+                pos += 4 + ((psm[pos + 2] << 8) | psm[pos + 3])
+        except IndexError:
+            return False
+        return aac and pos == stop and stop + 4 == len(psm)

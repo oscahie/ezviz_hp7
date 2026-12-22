@@ -59,7 +59,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from ._pes import PesParser
+from ._pes import PesParser, PsMapTracker
 from .const import DOMAIN
 from .pylocalapi.cloud_stream import open_cloud_stream
 
@@ -434,6 +434,10 @@ INPUT_ACCEPT_TIMEOUT = 20.0
 # (sub-second first frame), short enough that we don't leave a cloud session
 # open all day after a stray motion event.
 PREWARM_IDLE_TIMEOUT = 120.0
+
+# A LAN client waits this long for the first keyframe of a new session, so
+# that its audio and video start together.
+FIRST_GOP_WAIT = 6.0
 
 
 def _iter_nal_spans(data: bytes):
@@ -976,7 +980,8 @@ class Hp7StreamRelay:
         # parameter sets, so a GOP that starts on an IDR still needs them
         # prepended before a decoder can use it (#51).
         self._param_sets: bytes = b""
-        self._gop_lock = threading.Lock()
+        self._gop_lock = threading.RLock()
+        self._ps_map = PsMapTracker()
         # True while the active shared source is the CPD7 LAN pipeline.
         self._active_lan: bool = False
         self._idle_handle: Optional[asyncio.TimerHandle] = None
@@ -1972,6 +1977,7 @@ class Hp7StreamRelay:
         with self._gop_lock:
             self._gop_buf = bytearray()
             self._param_sets = b""
+            self._ps_map = PsMapTracker()
         self._es_dump_buf = bytearray()
         self._es_dump_done = False
         self._ps_dump_buf = bytearray()
@@ -2005,20 +2011,20 @@ class Hp7StreamRelay:
                     # LAN path: the decoder emits complete MPEG-PS (muxed
                     # video + audio). Fan the raw feed out for the VIDEO
                     # (one ffmpeg `-f mpeg` input, demuxed internally) AND
-                    # separately extract the AUDIO PES (0xC0) — the LAN
-                    # MPEG-PS PMT mislabels the audio as MP2 but it's
-                    # actually AAC ADTS (confirmed from a capture: ff f1
-                    # ... = AAC LC 16 kHz mono). ffmpeg can't decode it as
-                    # MP2, so we feed the extracted AAC to a second input
-                    # instead. Video stays a clean raw passthrough; audio
-                    # comes from the de-mislabelled PES.
+                    # separately extract the AUDIO PES (0xC0), AAC ADTS, for
+                    # the clients that cannot read it from the container (see
+                    # muxed_audio in _serve_client).
                     body = self._maybe_decrypt(body)
                     if not body:
                         continue
                     v_bytes += len(body)
-                    self._gop_update(body)
                     self._ps_dump(body)
-                    self._fanout(self._sub_raw_qs, body, video=True)
+                    with self._gop_lock:
+                        # Together: a client subscribing in between would get
+                        # this chunk twice, or not at all.
+                        self._ps_map.feed(body)
+                        self._gop_update(body)
+                        self._fanout(self._sub_raw_qs, body, video=True)
                     for stream_id, payload in parser.feed(body):
                         if stream_id == AUDIO_STREAM_ID and payload:
                             if self._irap_only_crypt and self._decrypt_key:
@@ -2251,39 +2257,70 @@ class Hp7StreamRelay:
         # Preload BEFORE subscribing: chunks land in order ahead of the live
         # feed; a queue.Full mid-preload truncates the replay and the viewer
         # just falls back to waiting for the next keyframe.
-        gop = self._gop_snapshot()
-        # A port-8000 client with no GOP to preload is held back until the
-        # next keyframe (see below), so its relay ffmpeg can stop probing
-        # early.
-        starts_on_keyframe = self._stream_source == "local_sdk" and not gop
         if lan:
-            for chunk in gop:
+            give_up = time.monotonic() + FIRST_GOP_WAIT
+            while (
+                self._shared_vtm is not None
+                and not self._gop_snapshot()
+                and time.monotonic() < give_up
+            ):
+                await asyncio.sleep(0.1)
+            if self._shared_vtm is None:
+                # Closed meanwhile: nothing would ever feed this client.
+                sniffer.close()
                 try:
-                    raw_q.put_nowait(chunk)
-                except queue.Full:
-                    break
-            if not gop:
-                # Nothing to preload: hold the live feed back until the
-                # next keyframe. The sub stream joins mid-GOP and can't be
-                # forced to an IDR, and feeding ffmpeg P-frames first only
-                # delays its probe past the keyframe.
-                self._q_resync.add(id(raw_q))
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                return
+        with self._gop_lock:
+            gop = self._gop_snapshot()
+            # A port-8000 client with no GOP to preload is held back until the
+            # next keyframe (see below), so its relay ffmpeg can stop probing
+            # early.
+            starts_on_keyframe = self._stream_source == "local_sdk" and not gop
+            # Read the audio from the container when possible: it then shares
+            # the video's clock. The extracted AAC has no timestamps and starts
+            # at the live edge while the video restarts from the cached GOP,
+            # which shifts the sound by the age of that GOP. Encrypted audio
+            # (HP7 Pro) still needs the extracted, decrypted copy.
+            muxed_audio = bool(
+                lan
+                and gop
+                and self._ps_map.psm
+                and not (self._irap_only_crypt and self._decrypt_key)
+            )
             now0 = time.monotonic()
-            self._q_last_drain[id(raw_q)] = now0
-            self._q_last_drain[id(a_q)] = now0
-            self._sub_raw_qs.append(raw_q)
-            self._sub_a_qs.append(a_q)  # de-mislabelled AAC audio
-        else:
-            for chunk in gop:
-                try:
-                    v_q.put_nowait(chunk)
-                except queue.Full:
-                    break
-            now0 = time.monotonic()
-            self._q_last_drain[id(v_q)] = now0
-            self._q_last_drain[id(a_q)] = now0
-            self._sub_v_qs.append(v_q)
-            self._sub_a_qs.append(a_q)
+            if lan:
+                if muxed_audio:
+                    gop.insert(0, self._ps_map.psm)
+                for chunk in gop:
+                    try:
+                        raw_q.put_nowait(chunk)
+                    except queue.Full:
+                        break
+                if not gop:
+                    # Nothing to preload: hold the live feed back until the
+                    # next keyframe. The sub stream joins mid-GOP and can't be
+                    # forced to an IDR, and feeding ffmpeg P-frames first only
+                    # delays its probe past the keyframe.
+                    self._q_resync.add(id(raw_q))
+                self._q_last_drain[id(raw_q)] = now0
+                self._sub_raw_qs.append(raw_q)
+                if not muxed_audio:
+                    self._q_last_drain[id(a_q)] = now0
+                    self._sub_a_qs.append(a_q)
+            else:
+                for chunk in gop:
+                    try:
+                        v_q.put_nowait(chunk)
+                    except queue.Full:
+                        break
+                self._q_last_drain[id(v_q)] = now0
+                self._q_last_drain[id(a_q)] = now0
+                self._sub_v_qs.append(v_q)
+                self._sub_a_qs.append(a_q)
         if gop:
             _LOGGER.debug(
                 "Hp7StreamRelay: preloaded %d GOP chunks to new client",
@@ -2312,16 +2349,11 @@ class Hp7StreamRelay:
                 # internally and copies video. Codec autodetected by the
                 # mpeg demuxer, so no -f h264/hevc guessing.
                 #
-                # Audio is dropped (-an) for now. The LAN MPEG-PS tags audio
-                # as MP2 but the frames have broken headers ("mp2 Header
-                # missing", #36 bob) — it's almost certainly AAC/G.711
-                # mislabelled, like the VTM cloud path. Undecodable MP2 can't
-                # be re-encoded to the AAC that HA's WebRTC needs, and copying
-                # raw MP2 doesn't play over WebRTC either, so we keep video
-                # clean and stable and revisit audio once the real codec is
-                # identified from a capture.
+                # The audio is AAC, but ffmpeg takes it for MP2 unless the
+                # stream opens with the Program Stream Map (muxed_audio).
                 raw_listener, raw_port = _open_local_listener()
-                a_listener, a_port = _open_local_listener()
+                if not muxed_audio:
+                    a_listener, a_port = _open_local_listener()
                 # Transcode HEVC -> H.264 so HA's WebRTC path shows a picture
                 # (HEVC copy = grey screen / decoder errors, #36 hehsni, #37
                 # Quenbo CP7). Transcode when the user forces hevc OR when
@@ -2374,19 +2406,24 @@ class Hp7StreamRelay:
                     # inputs, which genuinely have no timestamps.
                     "-f", "mpeg",
                     "-i", f"tcp://127.0.0.1:{raw_port}",
-                    # No wallclock here either: arrival-time stamps on the
-                    # audio made the muxer drop 3-5 video frames every ~8 s
-                    # and sent audio timestamps backwards (WebRTC mode, HP7
-                    # Pro). Without it ffmpeg counts samples (1024 per AAC
-                    # frame), which follows the device clock like the video.
-                    "-analyzeduration", "200000", "-probesize", "200000",
-                    "-f", "aac",
-                    "-i", f"tcp://127.0.0.1:{a_port}",
-                    # Video from the raw MPEG-PS input (its mislabelled MP2
-                    # audio is ignored, not mapped); audio from the extracted
-                    # AAC input.
-                    "-map", "0:v:0", "-map", "1:a:0",
                 ]
+                if muxed_audio:
+                    cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+                else:
+                    cmd += [
+                        # No wallclock here either: arrival-time stamps on the
+                        # audio made the muxer drop 3-5 video frames every
+                        # ~8 s and sent audio timestamps backwards (WebRTC
+                        # mode, HP7 Pro). Without it ffmpeg counts samples
+                        # (1024 per AAC frame), which follows the device clock
+                        # like the video.
+                        "-analyzeduration", "200000", "-probesize", "200000",
+                        "-f", "aac",
+                        "-i", f"tcp://127.0.0.1:{a_port}",
+                        # Video from the raw MPEG-PS input, audio from the
+                        # extracted AAC input.
+                        "-map", "0:v:0", "-map", "1:a:0",
+                    ]
                 if lan_transcode:
                     cmd += [
                         "-c:v", "libx264",
@@ -2497,13 +2534,14 @@ class Hp7StreamRelay:
                     name=f"hp7-lan-send-{self._serial}",
                     daemon=True,
                 )
-                a_sender_t = threading.Thread(
-                    target=_sender_thread,
-                    args=(a_listener, a_q, stop_event, "audio", _mk_drain(self._q_last_drain, a_q)),
-                    name=f"hp7-lan-asend-{self._serial}",
-                    daemon=True,
-                )
-                threads = [raw_sender_t, a_sender_t]
+                threads = [raw_sender_t]
+                if not muxed_audio:
+                    threads.append(threading.Thread(
+                        target=_sender_thread,
+                        args=(a_listener, a_q, stop_event, "audio", _mk_drain(self._q_last_drain, a_q)),
+                        name=f"hp7-lan-asend-{self._serial}",
+                        daemon=True,
+                    ))
             else:
                 v_sender_t = threading.Thread(
                     target=_sender_thread,
