@@ -12,6 +12,7 @@ import logging
 import re
 import socket
 import struct
+import threading
 import time
 import uuid
 
@@ -27,7 +28,7 @@ PORT_CTRL = 9010
 PORT_PLAY = 9020
 DEFAULT_RX_PORT = 10105
 
-CMD_INIT = 0x2013  # init session   (port 9010)
+CMD_STOP = 0x2013  # stop a session (port 9010)
 CMD_INVITE = 0x2011  # invite stream  (port 9010)
 CMD_PLAY = 0x3105  # play           (port 9020)
 
@@ -42,9 +43,17 @@ AES_IV = b"01234567" + b"\x00" * 8
 # captured traffic looks identical.
 PLACEHOLDER_OP_CODE = "ABCDEFG"
 
-# Session ID for the cmd 0x2013 INIT request.  The firmware accepts
-# any value; this matches what the official app uses.
+# Session the official app stops before opening its own.  The firmware answers
+# OK for an unknown id, so without a session of ours to stop we send the same.
 INIT_SESSION_ID = 10011
+
+# Sessions opened and not confirmed stopped, per host.  Closing our socket is
+# not enough: the doorbell leaves its side open until told to stop.  Leftovers
+# (network drop) are stopped before the next open.
+_OPEN_SESSIONS: dict[str, set[int]] = {}
+_OPEN_LOCK = threading.Lock()
+STOP_TIMEOUT = 2.0
+MAX_LEFTOVERS = 8
 
 
 def _encrypt(key: bytes, plaintext: bytes) -> bytes:
@@ -224,6 +233,7 @@ class Cpd7LanClient:
         self._ecdh_priv = None
         self._ecdh_pub_b64: str | None = None
         self._closed = False
+        self._session: int | None = None
 
     @property
     def ecdh_priv(self):
@@ -256,14 +266,13 @@ class Cpd7LanClient:
         my_ip = _discover_local_ip(self._host)
         _LOGGER.debug("CPD7 LAN start host=%s my_ip=%s", self._host, my_ip)
 
-        # INIT
-        sock_ctrl = socket.create_connection(
-            (self._host, PORT_CTRL), timeout=self._connect_timeout
-        )
-        try:
-            self._send_cmd(sock_ctrl, 1, CMD_INIT, _xml_init(INIT_SESSION_ID), "INIT")
-        finally:
-            sock_ctrl.close()
+        # Stop what an earlier connection may have left behind.
+        with _OPEN_LOCK:
+            leftovers = sorted(_OPEN_SESSIONS.get(self._host, ()))
+        for session in leftovers[-MAX_LEFTOVERS:] or [INIT_SESSION_ID]:
+            self._stop_session(session, self._connect_timeout)
+        with _OPEN_LOCK:
+            _OPEN_SESSIONS.get(self._host, set()).difference_update(leftovers)
 
         # INVITE
         sock_inv = socket.create_connection(
@@ -292,6 +301,9 @@ class Cpd7LanClient:
                 + resp_plain[:200].decode(errors="replace")
             )
         session = int(m.group(1))
+        self._session = session
+        with _OPEN_LOCK:
+            _OPEN_SESSIONS.setdefault(self._host, set()).add(session)
 
         # PLAY (keep socket open for the encrypted stream that follows)
         sock_play = socket.create_connection(
@@ -303,6 +315,14 @@ class Cpd7LanClient:
             sock_play.close()
             raise
         self._play_sock = sock_play
+
+    def _stop_session(self, session: int, timeout: float) -> None:
+        """Tell the doorbell to end ``session``.  Raises if unreachable."""
+        sock = socket.create_connection((self._host, PORT_CTRL), timeout=timeout)
+        try:
+            self._send_cmd(sock, 1, CMD_STOP, _xml_init(session), "STOP")
+        finally:
+            sock.close()
 
     def read_chunk(self, max_bytes: int = 65536) -> bytes:
         """Blocking recv on the play socket.  Returns b'' on timeout or EOF."""
@@ -318,6 +338,16 @@ class Cpd7LanClient:
 
     def close(self) -> None:
         self._closed = True
+        session, self._session = self._session, None
+        if session is not None:
+            self._cmd_timeout = STOP_TIMEOUT
+            try:
+                self._stop_session(session, STOP_TIMEOUT)
+                with _OPEN_LOCK:
+                    _OPEN_SESSIONS.get(self._host, set()).discard(session)
+            except Exception as exc:  # noqa: BLE001
+                # Off the network: kept in _OPEN_SESSIONS for the next open.
+                _LOGGER.debug("CPD7 STOP of %d failed: %s", session, exc)
         if self._play_sock is not None:
             try:
                 self._play_sock.shutdown(socket.SHUT_RDWR)

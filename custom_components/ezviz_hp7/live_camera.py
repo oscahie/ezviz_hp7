@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Optional
 
 from homeassistant.components.camera import Camera
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -110,6 +111,7 @@ class Cpd7LanSource:
         try:
             client.start()
         except Exception:
+            client.close()  # the session may exist already (PLAY failed)
             # Same level as the "prewarm failed" warning below so this shows
             # up without needing debug logging enabled — ip/related let us
             # tell "stale/wrong LAN target" apart from "device genuinely not
@@ -2845,6 +2847,15 @@ async def async_setup_live_entities(
         hass, serial, stream_source, needs_code=not relay._login_code
     )
     await relay.start()
+
+    # Entries are not unloaded when Home Assistant stops: without this the
+    # doorbell keeps a session open after every restart.
+    async def _stop_relay(_event: Any) -> None:
+        await relay.stop()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _stop_relay)
+    )
     data["live_relay"] = relay
     # Let the coordinator see the relay so it can back polling off while
     # someone is watching the LAN stream (#44).
