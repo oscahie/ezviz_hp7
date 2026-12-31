@@ -394,6 +394,7 @@ VIDEO_QUEUE_SIZE = 4096
 # First-output allowance is generous: the 10 MB probe window (0.13.9) can
 # legitimately take ~60 s on a low-bitrate stream before the first byte.
 FIRST_OUTPUT_TIMEOUT = 90.0
+HPD7_SUB_FIRST_OUTPUT_TIMEOUT = 15.0
 OUTPUT_STALL_TIMEOUT = 30.0
 # Upper bound on the GOP cache (#37). A 1 Mbit/s stream with a 30 s keyframe
 # interval accumulates ~4 MB per GOP; 8 MB covers that with headroom. If a
@@ -724,12 +725,24 @@ def _sender_thread(
     stop: threading.Event,
     label: str,
     on_drain: Any = None,
+    interruptible: bool = False,
 ) -> None:
     """Wait for ffmpeg to connect, then forward the queue into that socket."""
     try:
-        listener.settimeout(INPUT_ACCEPT_TIMEOUT)
+        listener.settimeout(0.5 if interruptible else INPUT_ACCEPT_TIMEOUT)
         try:
-            conn, peer = listener.accept()
+            # Closing the listening socket from another thread does not
+            # reliably interrupt accept(). Keep the same overall deadline.
+            deadline = time.monotonic() + INPUT_ACCEPT_TIMEOUT
+            while True:
+                try:
+                    conn, peer = listener.accept()
+                    break
+                except socket.timeout:
+                    if interruptible and stop.is_set():
+                        return
+                    if not interruptible or time.monotonic() >= deadline:
+                        raise
         except socket.timeout:
             _LOGGER.warning(
                 "Hp7StreamRelay: ffmpeg %s input accept timed out", label
@@ -814,6 +827,20 @@ def _psm_video_stream_type(data: bytes) -> Optional[int]:
     return None
 
 
+class _SubSession:
+    """One local HPD7 substream generation, shared by its FFmpeg clients."""
+
+    def __init__(self) -> None:
+        self.source_bytes = 0
+        self.mpeg_bytes = 0
+        self.playing = 0
+
+    def count_input(self, payloads: Iterable[bytes]) -> Iterator[bytes]:
+        for payload in payloads:
+            self.source_bytes += len(payload)
+            yield payload
+
+
 class Hp7StreamRelay:
     """Per-entry TCP server. Each accept opens a VTM session and forwards
     muxed MPEG-TS (H.264 + AAC) to the connected client (HA Stream component)."""
@@ -835,6 +862,7 @@ class Hp7StreamRelay:
         encryption_key: str = "",
         verification_code: str = "",
         hass: Any = None,
+        model: str = "",
     ) -> None:
         self._hass = hass
         self._api = api
@@ -893,6 +921,11 @@ class Hp7StreamRelay:
         self._consecutive_failures: int = 0
         self._connect_lock = asyncio.Lock()
         # Shared (pre-warmed) VTM session + broadcast bookkeeping.
+        self._fast_sub = (
+            model == "HPD7" and self._stream_source == "local_sdk"
+            and self._stream_quality == "sub"
+        )
+        self._sub_session: _SubSession | None = None
         self._shared_lock = asyncio.Lock()
         self._shared_vtm: Any = None
         self._shared_stop = threading.Event()
@@ -1842,6 +1875,8 @@ class Hp7StreamRelay:
                 getattr(info, "streamssn", "?"),
             )
             self._shared_vtm = vtm
+            if self._fast_sub:
+                self._sub_session = _SubSession()
             self._active_lan = isinstance(
                 vtm, (Cpd7LanSource, NetSdkLanSource, _PreStartedSource)
             )
@@ -1876,7 +1911,7 @@ class Hp7StreamRelay:
             return
         asyncio.create_task(self._shutdown_shared())
 
-    async def _shutdown_shared(self) -> None:
+    async def _shutdown_shared(self, *, failed_start: _SubSession | None = None) -> None:
         if self._stopping:
             # prewarm() holds this lock across the cloud handshake, which has
             # no timeout. While stopping, don't wait on it: the session it is
@@ -1894,7 +1929,18 @@ class Hp7StreamRelay:
         else:
             await self._shared_lock.acquire()
         try:
+            # Several clients can time out together. Never reset a replacement
+            # session or interrupt another client that already has output.
+            if failed_start is not None and (
+                failed_start is not self._sub_session or failed_start.playing
+                or self._shared_vtm is None
+            ):
+                return
             vtm = self._shared_vtm
+            reader = self._shared_reader
+            if failed_start is not None:
+                self._shared_reader = None
+            self._sub_session = None
             self._shared_vtm = None
             self._shared_stop.set()
             for q in (
@@ -1925,9 +1971,10 @@ class Hp7StreamRelay:
                 )
             except Exception:
                 pass
-        reader = self._shared_reader
-        if reader is not None:
+        if failed_start is None:
+            reader = self._shared_reader
             self._shared_reader = None
+        if reader is not None:
             # join() blocks, so run it off the event loop.
             await loop.run_in_executor(None, reader.join, 2.0)
         _LOGGER.debug("Hp7StreamRelay: shared VTM torn down (serial=%s)", self._serial)
@@ -1967,6 +2014,7 @@ class Hp7StreamRelay:
     def _broadcast_reader(self) -> None:
         """Read VTM payloads -> PesParser -> fan out to per-client queues."""
         my_vtm = self._shared_vtm
+        sub = self._sub_session
         parser = PesParser()
         # Fresh session — a cached GOP from the previous source is stale.
         with self._gop_lock:
@@ -1994,10 +2042,13 @@ class Hp7StreamRelay:
         # tens of thousands of lines (#44, 20 GB session).
         next_v_log = next_a_log = time.monotonic() + PROGRESS_LOG_SEC
         try:
-            for body in self._hold_until_scrambling_known(
-                self._shared_vtm.iter_payloads()
-            ):
-                if self._shared_stop.is_set():
+            payloads = my_vtm.iter_payloads()
+            if sub is not None:
+                payloads = sub.count_input(payloads)
+            for body in self._hold_until_scrambling_known(payloads):
+                if self._shared_stop.is_set() or (
+                    sub is not None and sub is not self._sub_session
+                ):
                     break
                 if not body:
                     continue
@@ -2016,6 +2067,8 @@ class Hp7StreamRelay:
                     if not body:
                         continue
                     v_bytes += len(body)
+                    if sub is not None:
+                        sub.mpeg_bytes = v_bytes
                     self._gop_update(body)
                     self._ps_dump(body)
                     self._fanout(self._sub_raw_qs, body, video=True)
@@ -2112,13 +2165,16 @@ class Hp7StreamRelay:
                     "Hp7StreamRelay: broadcast reader stopped: %s", exc
                 )
         finally:
-            for q in (
-                list(self._sub_v_qs)
-                + list(self._sub_a_qs)
-                + list(self._sub_raw_qs)
-            ):
-                _put_sentinel(q)
-            if not self._shared_stop.is_set() and self._loop is not None:
+            # A late exit must not signal EOF to the next substream.
+            current = sub is None or self._sub_session is sub
+            if current:
+                for q in (
+                    list(self._sub_v_qs)
+                    + list(self._sub_a_qs)
+                    + list(self._sub_raw_qs)
+                ):
+                    _put_sentinel(q)
+            if current and not self._shared_stop.is_set() and self._loop is not None:
                 # Exited on its own (network error) rather than via
                 # _shutdown_shared, which would have already cleared
                 # self._shared_vtm itself. Hop onto the event loop to reset
@@ -2240,6 +2296,10 @@ class Hp7StreamRelay:
                 pass
             return
 
+        sub = self._sub_session
+        initial_source = sub.source_bytes if sub is not None else 0
+        initial_bytes = sub.mpeg_bytes if sub is not None else 0
+        got_output = False
         sniffer = _ClientProtocolSniffer(reader)
 
         # Subscribe to the broadcast. LAN serves one muxed MPEG-PS feed;
@@ -2493,13 +2553,13 @@ class Hp7StreamRelay:
             if lan:
                 raw_sender_t = threading.Thread(
                     target=_sender_thread,
-                    args=(raw_listener, raw_q, stop_event, "mpegps", _mk_drain(self._q_last_drain, raw_q)),
+                    args=(raw_listener, raw_q, stop_event, "mpegps", _mk_drain(self._q_last_drain, raw_q), sub is not None),
                     name=f"hp7-lan-send-{self._serial}",
                     daemon=True,
                 )
                 a_sender_t = threading.Thread(
                     target=_sender_thread,
-                    args=(a_listener, a_q, stop_event, "audio", _mk_drain(self._q_last_drain, a_q)),
+                    args=(a_listener, a_q, stop_event, "audio", _mk_drain(self._q_last_drain, a_q), sub is not None),
                     name=f"hp7-lan-asend-{self._serial}",
                     daemon=True,
                 )
@@ -2522,7 +2582,9 @@ class Hp7StreamRelay:
                 t.start()
 
             assert proc.stdout is not None
-            got_output = False
+            first_timeout = (
+                HPD7_SUB_FIRST_OUTPUT_TIMEOUT if sub is not None else FIRST_OUTPUT_TIMEOUT
+            )
             while True:
                 try:
                     data = await asyncio.wait_for(
@@ -2530,10 +2592,24 @@ class Hp7StreamRelay:
                         timeout=(
                             OUTPUT_STALL_TIMEOUT
                             if got_output
-                            else FIRST_OUTPUT_TIMEOUT
+                            else first_timeout
                         ),
                     )
                 except asyncio.TimeoutError:
+                    if sub is not None and not got_output:
+                        _LOGGER.warning(
+                            "HPD7 sub: no FFmpeg output in %.1fs, source_bytes=%d mpeg_bytes=%d "
+                            "cached_chunks=%d waiting_keyframe=%s video_drained=%s "
+                            "audio_drained=%s playing=%d current=%s",
+                            first_timeout, sub.source_bytes - initial_source,
+                            sub.mpeg_bytes - initial_bytes, len(gop),
+                            id(raw_q) in self._q_resync,
+                            self._q_last_drain.get(id(raw_q), now0) > now0,
+                            self._q_last_drain.get(id(a_q), now0) > now0,
+                            sub.playing, sub is self._sub_session,
+                        )
+                        await self._shutdown_shared(failed_start=sub)
+                        break
                     _LOGGER.warning(
                         "Hp7StreamRelay: relay ffmpeg produced no output for "
                         "%.0fs (serial=%s, got_output=%s) — closing session",
@@ -2551,10 +2627,12 @@ class Hp7StreamRelay:
                 if not data:
                     break
                 if not got_output:
+                    got_output = True
+                    if sub is not None:
+                        sub.playing += 1
                     preamble = sniffer.preamble()
                     if preamble:
                         writer.write(preamble)
-                got_output = True
                 try:
                     writer.write(data)
                     # A downstream client (go2rtc/HA stream) that stays
@@ -2579,6 +2657,8 @@ class Hp7StreamRelay:
                 self._serial, exc,
             )
         finally:
+            if sub is not None and got_output:
+                sub.playing -= 1
             sniffer.close()
             stop_event.set()
             # Unsubscribe from the shared broadcast.
@@ -2618,7 +2698,11 @@ class Hp7StreamRelay:
                     except OSError:
                         pass
             for t in threads:
-                t.join(timeout=2.0)
+                if sub is not None and not got_output:
+                    # An audio accept() may still be pending at 15s.
+                    await asyncio.to_thread(t.join, 2.0)
+                else:
+                    t.join(timeout=2.0)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -2894,6 +2978,7 @@ async def async_setup_live_entities(
             stream_source=stream_source,
             stream_mode=stream_mode,
             stream_quality="sub",
+            model=model,
             encryption_key=str(data.get("encryption_key") or ""),
             verification_code=str(data.get("verification_code") or ""),
             hass=hass,
