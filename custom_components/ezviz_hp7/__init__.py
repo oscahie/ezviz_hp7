@@ -246,6 +246,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, api, serial, monitor_serial, config_entry=entry
     )
     try:
+        # Seed the camera time zone and enrolment names before reading alarms.
+        await coordinator.settings.async_config_entry_first_refresh()
         await coordinator.async_config_entry_first_refresh()
     except Exception as exc:
         _LOGGER.debug("EZVIZ HP7 first refresh deferred: %s", exc)

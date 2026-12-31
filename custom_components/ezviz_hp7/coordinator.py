@@ -15,7 +15,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import delivery
-from .const import DOMAIN, UPDATE_INTERVAL_SEC
+from .const import DOMAIN, EVENT_INTERVAL_SEC, SETTINGS_INTERVAL_SEC
 
 # alarmType of a door-lock unlock record in the EZVIZ alarm list.
 ALARM_TYPE_UNLOCK_LOCK = 10242
@@ -111,12 +111,11 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-class Hp7Coordinator(DataUpdateCoordinator):
-    """Manage periodic data updates from EZVIZ HP7 API.
-    
-    This coordinator handles fetching device status and sensor data
-    at regular intervals and distributing updates to all entities.
-    """
+class _PollingCoordinator(DataUpdateCoordinator):
+    """Two independent HA timers and error streaks, one authenticated session."""
+
+    lane: str
+    interval: int
 
     def __init__(
         self,
@@ -125,6 +124,8 @@ class Hp7Coordinator(DataUpdateCoordinator):
         serial: str,
         monitor_serial: str | None = None,
         config_entry: ConfigEntry | None = None,
+        *,
+        events: Hp7Coordinator | None = None,
     ) -> None:
         """Initialize coordinator.
 
@@ -143,8 +144,8 @@ class Hp7Coordinator(DataUpdateCoordinator):
         # the base class actually declares it, fall back to plain init on
         # older builds.
         kwargs: dict[str, Any] = {
-            "name": "EZVIZ HP7",
-            "update_interval": timedelta(seconds=UPDATE_INTERVAL_SEC),
+            "name": f"EZVIZ HP7 {self.lane}",
+            "update_interval": timedelta(seconds=self.interval),
         }
         params = inspect.signature(DataUpdateCoordinator.__init__).parameters
         if "config_entry" in params and config_entry is not None:
@@ -160,39 +161,25 @@ class Hp7Coordinator(DataUpdateCoordinator):
             except AttributeError:
                 pass
 
-        self.delivery = delivery.Timeline(hass, serial)
         self.api = api
         self.serial = serial
         self.monitor_serial = monitor_serial
-        # The EZVIZ cloud (pagelist) hiccups often — 504 / euauth timeouts /
-        # brief rate-limits — usually recovering within a cycle or two. Rather
-        # than blanking every cloud-backed entity to "unknown" on the first
-        # blip, tolerate a short run of failures by holding the last-good data,
-        # and only surface UpdateFailed (entities unavailable) once the outage
-        # is sustained. 4 cycles * 15 s ≈ 1 min of grace (#36 andresako).
-        self._fail_streak: int = 0
-        self._last_alarm_time: str | None = None
-        self._last_alarm_detail: dict[str, Any] | None = None
-        # Key list cache (RFID cards / face / palm enrolments) — refresh
-        # every 5 min to keep KeyMgr API load minimal while still picking up
-        # new enrolments / renames within a polling cycle or two.
-        self._key_list: list[dict[str, Any]] | None = None
-        self._key_list_age: int = 10**6  # force first fetch
-        self._biometric_names: dict[str, list[str]] | None = None
-        # Unlock log (message list): rows, the newest unlock alarm it has
-        # seen, and when it was read (monotonic).
-        self._unlock_log: list[dict[str, Any]] | None = None
-        self._unlock_log_marker: Any = None
-        self._unlock_log_read: float = 0.0
-        # Log reads still owed after a call or unlock push (one per refresh
-        # the push schedules: the message list fills in a few seconds late).
-        self._unlock_log_reads_due = 0
-        self._last_unlock: dict[str, Any] | None = None
-        # Relay handle, set by the camera platform once it exists. Used to
-        # back polling off while someone is watching the LAN stream (#44).
-        self.live_relay: Any = None
-        self.live_relay_sub: Any = None
-        self._slowed_for_stream = False
+        self._fail_streak = 0
+        self._events = events if events is not None else self
+        self.delivery = events.delivery if events is not None else delivery.Timeline(hass, serial)
+        self._cloud_lock = events._cloud_lock if events is not None else asyncio.Lock()
+
+    async def _cloud(self, function, *args):
+        # Serialize individual requests on the shared requests.Session. Do not
+        # hold the lock over a whole cycle or block the HA event loop.
+        waiting = time.monotonic()
+        async with self._cloud_lock:
+            cycle = delivery.CYCLE.get()
+            if cycle is not None:
+                cycle["session_wait_ms"] = round(
+                    cycle.get("session_wait_ms", 0) + delivery.elapsed(waiting), 3
+                )
+            return await self.hass.async_add_executor_job(copy_context().run, function, *args)
 
     async def _async_refresh(self, *args, **kwargs):
         """Use Core's actual scheduled flag. Never infer origin from a timeout."""
@@ -206,7 +193,9 @@ class Hp7Coordinator(DataUpdateCoordinator):
         else:
             origin = {"source": "requested"}
         start = time.monotonic()
-        cycle = dict(origin, start=delivery.stamp(), health=self.delivery.health())
+        cycle = dict(origin, lane=self.lane, interval_s=self.interval,
+                     lan_viewers=self._events.has_lan_viewers(),
+                     start=delivery.stamp(), health=self.delivery.health())
         token = delivery.CYCLE.set(cycle)
         try:
             await super()._async_refresh(*args, **kwargs)
@@ -215,33 +204,78 @@ class Hp7Coordinator(DataUpdateCoordinator):
             delivery.CYCLE.reset(token)
             self.delivery.emit("refresh", **cycle, elapsed_ms=delivery.elapsed(start))
 
-    def _apply_stream_aware_interval(self) -> None:
-        """Poll slower while a local stream has viewers (#44).
+    async def _async_update_data(self) -> dict[str, Any]:
+        delivery.mark(status_start=delivery.stamp())
+        try:
+            data = await self._fetch()
+            failure = None if data else "empty status from cloud"
+        except Exception as exc:  # noqa: BLE001
+            failure = type(exc).__name__
+            delivery.mark(status_error=failure)
+        delivery.mark(status_end=delivery.stamp(), status_ok=failure is None)
 
-        AnthoPakPak's finding: when cloud calls stopped, the LAN stream went
-        from severely stuttering to perfectly smooth for hours. Several of
-        the endpoints we poll are proxied to the doorbell, and answering them
-        competes with its streaming task on the device's small CPU. So while
-        someone is actually watching, poll at a quarter of the rate; restore
-        the normal cadence as soon as the last viewer leaves.
-        """
-        watching = any(
-            relay is not None
-            and getattr(relay, "_active_lan", False)
-            and getattr(relay, "_active_clients", 0)
-            - getattr(relay, "_snapshot_clients", 0) > 0
-            for relay in (self.live_relay, self.live_relay_sub)
-        )
-        if watching == self._slowed_for_stream:
-            return
-        self._slowed_for_stream = watching
-        self.update_interval = timedelta(
-            seconds=UPDATE_INTERVAL_SEC * (4 if watching else 1)
-        )
-        _LOGGER.debug(
-            "EZVIZ HP7: poll interval -> %ss (local stream viewers: %s)",
-            self.update_interval.total_seconds(), watching,
-        )
+        if failure is not None:
+            self._fail_streak += 1
+            # Keep serving the previous cycle's values while the outage is
+            # short and we actually have something to serve.
+            if self._fail_streak <= 4 and self.data:
+                _LOGGER.warning(
+                    "EZVIZ %s fetch failed (%d in a row), keeping last "
+                    "known values: %s",
+                    self.lane, self._fail_streak,
+                    failure,
+                )
+                return self.data
+            # Right past the grace window, try re-authenticating once: an
+            # expired session would otherwise fail every poll until restart,
+            # which matches "unknown for hours" reports (#36). Do it a single
+            # time so we don't hammer login (and trip rate-limits) during a
+            # genuine cloud outage.
+            if self._fail_streak == 5 and time.monotonic() >= self._events._relogin_after:
+                _LOGGER.warning(
+                    "EZVIZ cloud failing for %d cycles — forcing re-login",
+                    self._fail_streak,
+                )
+                self._events._relogin_after = time.monotonic() + SETTINGS_INTERVAL_SEC
+                await self._cloud(self.api.force_relogin)
+            # Sustained outage (or no prior data): mark entities unavailable.
+            raise UpdateFailed(f"EZVIZ cloud fetch failed: {failure}")
+
+        # Success — clear the streak and continue with fresh data.
+        self._fail_streak = 0
+
+        return await self._complete(data)
+
+
+class Hp7SettingsCoordinator(_PollingCoordinator):
+    """Device state, settings and enrolments. Never reads the event inbox."""
+
+    lane = "settings"
+    interval = SETTINGS_INTERVAL_SEC
+
+    def __init__(self, events: Hp7Coordinator, config_entry: ConfigEntry | None):
+        super().__init__(events.hass, events.api, events.serial, events.monitor_serial,
+                         config_entry, events=events)
+        self.keys: list[dict[str, Any]] | None = None
+        self.biometric_names: dict[str, list[str]] | None = None
+
+    async def _fetch(self):
+        try:
+            return await self._cloud(self.api.get_status, self.serial, self.monitor_serial)
+        finally:
+            self._sync_monitor_issues()
+
+    async def _complete(self, data):
+        # Do not query KeyMgr on a switch/volume write or on a push.
+        cycle = delivery.CYCLE.get() or {}
+        if cycle.get("source") in {"setup", "poll"} or self.data is None:
+            keys = await self._cloud(self.api.get_key_list, self.serial)
+            if keys is not None:
+                self.keys = keys
+            names = await self._cloud(self.api.get_biometric_key_names, self.serial)
+            if names is not None:
+                self.biometric_names = names
+        return data
 
     def _sync_monitor_issues(self) -> None:
         """Raise / clear a Repairs notice per monitor whose settings fail."""
@@ -270,68 +304,52 @@ class Hp7Coordinator(DataUpdateCoordinator):
                 },
             )
 
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch latest device status from API.
 
-        Called periodically to update all coordinator data. When the
-        ``last_alarm_time`` field changes between polls we also call the
-        EZVIZ alarminfo endpoint once to fetch the detailed alarm record
-        (RFID card id, picture id, etc.) and embed it under
-        ``latest_alarm_detail``.
-        """
-        self._apply_stream_aware_interval()
-        delivery.mark(interval_s=self.update_interval.total_seconds(),
-                      lan_viewers=self._slowed_for_stream, status_start=delivery.stamp())
-        # A blip is either an exception OR an empty dict (get_status swallows
-        # RequestException and returns {}). Treat both the same: hold the last
-        # good data for a short grace window before degrading to unavailable.
-        try:
-            data = await self.hass.async_add_executor_job(
-                copy_context().run, self.api.get_status, self.serial, self.monitor_serial
-            )
-            failure: str | None = None if data else "empty status from cloud"
-        except Exception as exc:  # noqa: BLE001
-            data = None
-            failure = str(exc)
-            delivery.mark(status_error=type(exc).__name__)
-        delivery.mark(status_end=delivery.stamp(), status_ok=failure is None)
-        self._sync_monitor_issues()
+class Hp7Coordinator(_PollingCoordinator):
+    """Alarm inbox, snapshots and unlocks. Pushes target only this coordinator."""
 
-        if failure is not None:
-            self._fail_streak += 1
-            # Keep serving the previous cycle's values while the outage is
-            # short and we actually have something to serve.
-            if self._fail_streak <= 4 and self.data:
-                _LOGGER.warning(
-                    "EZVIZ cloud fetch failed (%d in a row), keeping last "
-                    "known values: %s",
-                    self._fail_streak,
-                    failure,
-                )
-                return self.data
-            # Right past the grace window, try re-authenticating once: an
-            # expired session would otherwise fail every poll until restart,
-            # which matches "unknown for hours" reports (#36). Do it a single
-            # time so we don't hammer login (and trip rate-limits) during a
-            # genuine cloud outage.
-            if self._fail_streak == 5:
-                _LOGGER.warning(
-                    "EZVIZ cloud failing for %d cycles — forcing re-login",
-                    self._fail_streak,
-                )
-                await self.hass.async_add_executor_job(self.api.force_relogin)
-            # Sustained outage (or no prior data): mark entities unavailable.
-            raise UpdateFailed(f"EZVIZ cloud fetch failed: {failure}")
+    lane = "events"
+    interval = EVENT_INTERVAL_SEC
 
-        # Success — clear the streak and continue with fresh data.
-        self._fail_streak = 0
+    def __init__(self, hass, api, serial, monitor_serial=None, config_entry=None):
+        super().__init__(hass, api, serial, monitor_serial, config_entry)
+        self._relogin_after = 0.0
+        self.settings = Hp7SettingsCoordinator(self, config_entry)
+        self._last_alarm_time: str | None = None
+        self._last_alarm_detail: dict[str, Any] | None = None
+        # Unlock log (message list): rows, the newest unlock alarm it has
+        # seen, and when it was read (monotonic).
+        self._unlock_log: list[dict[str, Any]] | None = None
+        self._unlock_log_marker: Any = None
+        self._unlock_log_read: float = 0.0
+        # Log reads still owed after a call or unlock push (one per refresh
+        # the push schedules: the message list fills in a few seconds late).
+        self._unlock_log_reads_due = 0
+        self._last_unlock: dict[str, Any] | None = None
+        # Retain LAN activity as a diagnostic only, never as a timer input.
+        self.live_relay: Any = None
+        self.live_relay_sub: Any = None
 
+    def has_lan_viewers(self) -> bool:
+        return any(
+            relay is not None
+            and getattr(relay, "_active_lan", False)
+            and getattr(relay, "_active_clients", 0)
+            - getattr(relay, "_snapshot_clients", 0) > 0
+            for relay in (self.live_relay, self.live_relay_sub)
+        )
+
+    async def _fetch(self):
+        timezone = (self.settings.data or {}).get("cam_timezone")
+        return await self._cloud(self.api.get_event_status, self.serial, timezone)
+
+    async def _complete(self, data):
         alarm_time = data.get("last_alarm_time")
         delivery.mark(last_alarm=delivery.local_time(alarm_time),
                       changed=bool(alarm_time and alarm_time != self._last_alarm_time))
         if alarm_time and alarm_time != self._last_alarm_time:
             delivery.mark(details_start=delivery.stamp())
-            recent = await self.hass.async_add_executor_job(
+            recent = await self._cloud(
                 self.api.get_recent_alarms, self.serial
             )
             delivery.mark(details_end=delivery.stamp(), details_ok=recent is not None,
@@ -365,31 +383,16 @@ class Hp7Coordinator(DataUpdateCoordinator):
         if self._last_alarm_detail is not None:
             data["latest_alarm_detail"] = self._last_alarm_detail
 
-        # Refresh key list every ~5 min (with UPDATE_INTERVAL_SEC = 15 that's
-        # one fetch every 20 polling cycles).
-        self._key_list_age += 1
-        if self._key_list_age >= 20 or self._key_list is None:
-            keys = await self.hass.async_add_executor_job(
-                self.api.get_key_list, self.serial
-            )
-            if keys is not None:
-                self._key_list = keys
-            bio = await self.hass.async_add_executor_job(
-                self.api.get_biometric_key_names, self.serial
-            )
-            if bio is not None:
-                self._biometric_names = bio
-            self._key_list_age = 0
-        if self._key_list is not None:
-            data["keys"] = self._key_list
+        if self.settings.keys is not None:
+            data["keys"] = self.settings.keys
 
-        # After the key list: the log names face/palm from the enrolments.
+        # Use cached enrolment names for the unlock log.
         await self._async_refresh_unlock_log()
         if self._unlock_log is not None:
             data["unlock_log"] = self._unlock_log
         if self._last_unlock is not None:
             category = unlock_category_from_detail(
-                self._last_unlock, self._biometric_names
+                self._last_unlock, self.settings.biometric_names
             )
             data["unlock"] = {
                 "time": self._last_unlock.get("alarmStartTime"),
@@ -432,7 +435,7 @@ class Hp7Coordinator(DataUpdateCoordinator):
         ):
             return
         self._unlock_log_read = time.monotonic()
-        names = self._biometric_names
+        names = self.settings.biometric_names
 
         def _categorize(who: str) -> str | None:
             return unlock_category_from_detail(
@@ -440,7 +443,7 @@ class Hp7Coordinator(DataUpdateCoordinator):
             )
 
         delivery.mark(history_start=delivery.stamp())
-        log = await self.hass.async_add_executor_job(
+        log = await self._cloud(
             self.api.fetch_unlock_log, self.serial, _categorize
         )
         delivery.mark(history_end=delivery.stamp(), history_ok=log is not None,

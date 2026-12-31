@@ -24,7 +24,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     serial = data["serial"]
     monitor_serial = data.get("monitor_serial")
     model = data.get("model") or "HP7"
-    coordinator = data["coordinator"]
+    coordinator = data["coordinator"].settings
 
     entities: list[NumberEntity] = []
     entities.append(EzvizHp7ChimeVolume(coordinator, api, serial, model=model))
