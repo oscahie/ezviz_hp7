@@ -27,7 +27,7 @@ async def test_origin_publish_and_redaction(hass, tmp_path, transport):
     api.get_biometric_key_names.return_value = {}
     api.fetch_unlock_log.return_value = []
     api.get_recent_alarms.return_value = []
-    api.get_status.return_value = {"last_alarm_time": None}
+    api.get_event_status.return_value = {"last_alarm_time": None}
     coord = Hp7Coordinator(hass, api, SERIAL)
     coord.delivery.path = tmp_path / "trace"
     listener = Hp7PushListener(hass, api, coord)
@@ -43,7 +43,7 @@ async def test_origin_publish_and_redaction(hass, tmp_path, transport):
         camera._alarm_list()
         return {"last_alarm_time": WHEN}
 
-    api.get_status.side_effect = fetch
+    api.get_event_status.side_effect = fetch
     api.get_device_messages_list.return_value = {"message": [msg]}
     api.get_recent_alarms.return_value = [
         {"alarmId": "sensitive-id", "alarmStartTime": 1234, "alarmStartTimeStr": WHEN,
@@ -63,6 +63,8 @@ async def test_origin_publish_and_redaction(hass, tmp_path, transport):
     rows = [json.loads(s) for s in raw.splitlines()]
     runs = [r for r in rows if r["kind"] == "refresh"]
     assert [r["source"] for r in runs] == ["setup", transport, "poll", "requested"]
+    api.get_status.assert_not_called()
+    assert all(r["lane"] == "events" for r in runs)
     cycle = runs[1]
     assert cycle["push_ref"] == info["push_ref"] and cycle["delay_s"] == 4
     assert cycle["message_id"] == info["message_id"] == cycle["published"][0]["alarm_id"]
@@ -75,7 +77,7 @@ async def test_origin_publish_and_redaction(hass, tmp_path, transport):
 
 async def test_ignored_push_and_stale_cloud(hass, tmp_path):
     api = MagicMock()
-    api.get_status.return_value = {}
+    api.get_event_status.return_value = {}
     coord = Hp7Coordinator(hass, api, SERIAL)
     coord.delivery.path = tmp_path / "trace"
     coord.data = {"old": True}
@@ -128,7 +130,7 @@ async def test_poll_waiting_for_push_refresh_keeps_its_origin(hass, tmp_path):
         release.wait(3)
         return {"last_alarm_time": None}
 
-    api.get_status.side_effect = status
+    api.get_event_status.side_effect = status
     coord = Hp7Coordinator(hass, api, SERIAL)
     coord.delivery.path = tmp_path / "trace"
     listener = Hp7PushListener(hass, api, coord)

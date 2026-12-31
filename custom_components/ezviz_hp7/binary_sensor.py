@@ -255,11 +255,11 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     # detection. Not cloud-writable on the HPD7, so exposed as sensors, and
     # only when the device actually reports them (key present after the first
     # coordinator refresh) to avoid phantom "unknown" entities elsewhere.
-    cdata = coordinator.data or {}
+    cdata = coordinator.settings.data or {}
     for key, translation_key, device_class in FEATURE_MAP:
         if cdata.get(key) is not None:
             ent = Hp7BinarySimple(
-                coordinator, serial, model, key, translation_key, device_class
+                coordinator.settings, serial, model, key, translation_key, device_class
             )
             ent._attr_entity_category = EntityCategory.DIAGNOSTIC
             entities.append(ent)

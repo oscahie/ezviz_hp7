@@ -117,8 +117,10 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     model: str = data.get("model") or "HP7"
 
     entities: list[Hp7Sensor] = []
+    event_keys = {"motion", "last_alarm_time", "alarm_name", "seconds_last_trigger"}
     for cfg in SENSORS:
-        entity = Hp7Sensor(coordinator, serial, model, *cfg)
+        source = coordinator if cfg[0] in event_keys else coordinator.settings
+        entity = Hp7Sensor(source, serial, model, *cfg)
         if cfg[0] in DIAGNOSTIC_KEYS:
             entity._attr_entity_category = EntityCategory.DIAGNOSTIC
             entity._attr_entity_registry_enabled_default = False
@@ -126,9 +128,9 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
     # Read-only IoT feature value (#34): microphone volume, added only when the
     # device reports it (key present after the first coordinator refresh).
-    if (coordinator.data or {}).get("mic_volume") is not None:
+    if (coordinator.settings.data or {}).get("mic_volume") is not None:
         mic = Hp7Sensor(
-            coordinator, serial, model,
+            coordinator.settings, serial, model,
             "mic_volume", "mic_volume", None, "%", "mdi:microphone", None,
         )
         mic._attr_entity_category = EntityCategory.DIAGNOSTIC

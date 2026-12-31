@@ -1,6 +1,6 @@
 """EZVIZ cloud push -> immediate coordinator refresh.
 
-The coordinator polls every 15 s (60 s while a LAN stream is watched), so a
+The event coordinator polls every 10 s, including during LAN video, so a
 ring or unlock could take that long to reach HA. EZVIZ pushes a message as
 soon as the device reports an event; on a push for this entry's device we
 refresh right away. The detailed alarm record (who unlocked, how) shows up in
