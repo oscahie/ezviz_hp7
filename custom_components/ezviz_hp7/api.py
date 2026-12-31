@@ -12,6 +12,7 @@ import requests
 from homeassistant.util import dt as dt_util
 from requests.exceptions import RequestException
 
+from . import delivery
 from .pylocalapi.client import EzvizClient
 from .pylocalapi.exceptions import EzvizAuthVerificationCode
 from .pylocalapi.camera import EzvizCamera
@@ -285,6 +286,7 @@ class Hp7Api:
         state: dict[str, Any],
         save_state: Any,
         on_message: Any,
+        observe: Any = None,
     ) -> Any:
         """Start the channel-99 long link (calls + alarms) and return it.
 
@@ -298,7 +300,7 @@ class Hp7Api:
             raise Channel99Error("no stored password for the app-profile login")
         host = (self._token or {}).get("api_url") or self._url
         push = Channel99Push(
-            self._username, self._password, host, state, save_state, on_message
+            self._username, self._password, host, state, save_state, on_message, observe
         )
         try:
             push.start()
@@ -1805,6 +1807,7 @@ class Hp7Api:
             multi-monitor: ``chime_is_on_monitors`` and
             ``chime_volume_monitors`` are dicts keyed by monitor serial.
         """
+        delivery.mark(executor_start=delivery.stamp())
         self.ensure_client()
         if not self._client:
             return {}
@@ -1915,5 +1918,6 @@ class Hp7Api:
             return status_data
 
         except (KeyError, AttributeError, ValueError, TypeError, RequestException) as exc:
+            delivery.mark(status_error=type(exc).__name__)
             _LOGGER.warning("Failed to get device status for %s: %s", serial, exc)
             return {}

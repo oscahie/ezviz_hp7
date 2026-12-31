@@ -1,6 +1,8 @@
 """Data update coordinator for EZVIZ HP7."""
 from __future__ import annotations
 
+import asyncio
+from contextvars import copy_context
 import inspect
 import logging
 import time
@@ -12,6 +14,7 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 
+from . import delivery
 from .const import DOMAIN, UPDATE_INTERVAL_SEC
 
 # alarmType of a door-lock unlock record in the EZVIZ alarm list.
@@ -157,6 +160,7 @@ class Hp7Coordinator(DataUpdateCoordinator):
             except AttributeError:
                 pass
 
+        self.delivery = delivery.Timeline(hass, serial)
         self.api = api
         self.serial = serial
         self.monitor_serial = monitor_serial
@@ -189,6 +193,27 @@ class Hp7Coordinator(DataUpdateCoordinator):
         self.live_relay: Any = None
         self.live_relay_sub: Any = None
         self._slowed_for_stream = False
+
+    async def _async_refresh(self, *args, **kwargs):
+        """Use Core's actual scheduled flag. Never infer origin from a timeout."""
+        cause = delivery.CAUSE.get()
+        if kwargs.get("scheduled"):
+            origin = {"source": "poll"}
+        elif cause and cause[0] is asyncio.current_task():
+            origin = cause[1]
+        elif kwargs.get("raise_on_entry_error"):
+            origin = {"source": "setup"}
+        else:
+            origin = {"source": "requested"}
+        start = time.monotonic()
+        cycle = dict(origin, start=delivery.stamp(), health=self.delivery.health())
+        token = delivery.CYCLE.set(cycle)
+        try:
+            await super()._async_refresh(*args, **kwargs)
+            cycle["ha_success"] = self.last_update_success
+        finally:
+            delivery.CYCLE.reset(token)
+            self.delivery.emit("refresh", **cycle, elapsed_ms=delivery.elapsed(start))
 
     def _apply_stream_aware_interval(self) -> None:
         """Poll slower while a local stream has viewers (#44).
@@ -255,17 +280,21 @@ class Hp7Coordinator(DataUpdateCoordinator):
         ``latest_alarm_detail``.
         """
         self._apply_stream_aware_interval()
+        delivery.mark(interval_s=self.update_interval.total_seconds(),
+                      lan_viewers=self._slowed_for_stream, status_start=delivery.stamp())
         # A blip is either an exception OR an empty dict (get_status swallows
         # RequestException and returns {}). Treat both the same: hold the last
         # good data for a short grace window before degrading to unavailable.
         try:
             data = await self.hass.async_add_executor_job(
-                self.api.get_status, self.serial, self.monitor_serial
+                copy_context().run, self.api.get_status, self.serial, self.monitor_serial
             )
             failure: str | None = None if data else "empty status from cloud"
         except Exception as exc:  # noqa: BLE001
             data = None
             failure = str(exc)
+            delivery.mark(status_error=type(exc).__name__)
+        delivery.mark(status_end=delivery.stamp(), status_ok=failure is None)
         self._sync_monitor_issues()
 
         if failure is not None:
@@ -298,10 +327,18 @@ class Hp7Coordinator(DataUpdateCoordinator):
         self._fail_streak = 0
 
         alarm_time = data.get("last_alarm_time")
+        delivery.mark(last_alarm=delivery.local_time(alarm_time),
+                      changed=bool(alarm_time and alarm_time != self._last_alarm_time))
         if alarm_time and alarm_time != self._last_alarm_time:
+            delivery.mark(details_start=delivery.stamp())
             recent = await self.hass.async_add_executor_job(
                 self.api.get_recent_alarms, self.serial
             )
+            delivery.mark(details_end=delivery.stamp(), details_ok=recent is not None,
+                          details=[{"id": delivery.fingerprint(a.get("alarmId")),
+                                    "local": delivery.local_time(a.get("alarmStartTimeStr")),
+                                    "type": delivery.code(a.get("alarmType"))}
+                                   for a in (recent or [])[:5]])
             if recent:
                 self._last_alarm_detail = recent[0]
                 # Newest lock-unlock record, which a detection alarm right
@@ -402,8 +439,13 @@ class Hp7Coordinator(DataUpdateCoordinator):
                 {"alarmType": ALARM_TYPE_UNLOCK_LOCK, "customerType": who}, names
             )
 
+        delivery.mark(history_start=delivery.stamp())
         log = await self.hass.async_add_executor_job(
             self.api.fetch_unlock_log, self.serial, _categorize
         )
+        delivery.mark(history_end=delivery.stamp(), history_ok=log is not None,
+                      history=[{"id": delivery.fingerprint(item.get("id")),
+                                "local": delivery.local_time(item.get("time_str"))}
+                               for item in (log or [])[:3]])
         if log is not None:
             self._unlock_log = log

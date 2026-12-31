@@ -18,6 +18,8 @@ Two transports, one at a time:
 from __future__ import annotations
 
 import asyncio
+from functools import partial
+from time import monotonic
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -27,6 +29,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
+from . import delivery
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -56,6 +59,8 @@ class Hp7PushListener:
         self._hass = hass
         self._api = api
         self._coordinator = coordinator
+        self._trace = coordinator.delivery
+        self._trace.status = self._health
         # Serials a push can carry for this entry: the door station's own,
         # its bare monitor part ("BK5833838" of "BK5833838-BK5832013") and
         # the monitor serial.
@@ -79,6 +84,12 @@ class Hp7PushListener:
         self._refresh_unsubs: list[Any] = []
         self._stopped = False
 
+    def _health(self):
+        state = {"mode": self._mode or "none"}
+        if self._mode == "channel99" and self._push is not None:
+            state.update(self._push.diagnostics())
+        return state
+
     @property
     def mode(self) -> str | None:
         return self._mode
@@ -99,7 +110,8 @@ class Hp7PushListener:
             state = {}
         try:
             push = await self._hass.async_add_executor_job(
-                self._api.start_channel99, state, self._save_state, self._on_message
+                self._api.start_channel99, state, self._save_state,
+                partial(self._on_message, transport="channel99"), self._trace.emit
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
@@ -107,12 +119,14 @@ class Hp7PushListener:
                 "fall back to polling",
                 self._coordinator.serial, exc,
             )
+            self._trace.emit("start_failed", mode="channel99", error=type(exc).__name__)
             self._raise_issue(str(exc))
             return False
         if self._stopped:  # unloaded while connecting
             await self._hass.async_add_executor_job(push.stop)
             return True
         self._push, self._mode = push, "channel99"
+        self._trace.emit("started", mode="channel99")
         ir.async_delete_issue(self._hass, DOMAIN, self._issue_id)
         self._health_unsub = async_track_time_interval(
             self._hass, self._async_check_channel99, HEALTH_CHECK
@@ -126,13 +140,14 @@ class Hp7PushListener:
             return
         try:
             push = await self._hass.async_add_executor_job(
-                self._api.start_push, self._on_message
+                self._api.start_push, partial(self._on_message, transport="legacy")
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
                 "EZVIZ push unavailable for %s (%s); polling only, retry in %ss",
                 self._coordinator.serial, exc, RETRY_START_SEC,
             )
+            self._trace.emit("start_failed", mode="legacy", error=type(exc).__name__)
             self._retry_unsub = async_call_later(
                 self._hass, RETRY_START_SEC, self.async_start
             )
@@ -141,6 +156,7 @@ class Hp7PushListener:
             await self._hass.async_add_executor_job(push.stop)
             return
         self._push, self._mode = push, "legacy"
+        self._trace.emit("started", mode="legacy")
         # Channel 99 may come back (e.g. after the user clears an MFA prompt
         # in the app); try it again now and then.
         self._channel99_retry_unsub = async_call_later(
@@ -152,6 +168,7 @@ class Hp7PushListener:
         push = self._push
         if self._stopped or self._mode != "channel99" or push is None:
             return
+        self._trace.emit("health", health=self._trace.health())
         if not push.failed:
             return
         _LOGGER.warning(
@@ -222,11 +239,15 @@ class Hp7PushListener:
         ).result(_SAVE_TIMEOUT)
 
     # -- messages ----------------------------------------------------------
-    def _on_message(self, message: dict[str, Any]) -> None:
+    def _on_message(self, message: dict[str, Any], *, transport=None) -> None:
         """Push thread: hand matching pushes to the event loop."""
         ext = message.get("ext")
         serial = ext.get("device_serial") if isinstance(ext, dict) else None
-        if serial not in self._serials:
+        received = monotonic()
+        accepted = isinstance(serial, str) and serial in self._serials
+        info = delivery.push_info(message, transport or self._mode, accepted)
+        self._trace.emit("push", **info)
+        if not accepted:
             _LOGGER.debug(
                 "EZVIZ push (%s) for another entry (%s), ignored", self._mode, serial
             )
@@ -241,15 +262,17 @@ class Hp7PushListener:
             self._hass.loop.call_soon_threadsafe(
                 self._coordinator.unlock_log_event_pushed, len(REFRESH_DELAYS)
             )
-        self._hass.loop.call_soon_threadsafe(self._schedule_refreshes)
+        self._hass.loop.call_soon_threadsafe(self._schedule_refreshes, info, received)
 
     @callback
-    def _schedule_refreshes(self) -> None:
+    def _schedule_refreshes(self, info, received) -> None:
         if self._stopped:
             return
         self._cancel_refreshes()
         self._refresh_unsubs = [
-            async_call_later(self._hass, delay, self._refresh)
+            async_call_later(
+                self._hass, delay, partial(self._refresh, info=info, received=received, delay=delay)
+            )
             for delay in REFRESH_DELAYS
         ]
 
@@ -258,6 +281,13 @@ class Hp7PushListener:
             unsub()
         self._refresh_unsubs = []
 
-    async def _refresh(self, _now: Any) -> None:
+    async def _refresh(self, _now: Any, *, info, received, delay) -> None:
         if not self._stopped:
-            await self._coordinator.async_refresh()
+            cause = dict(source=info["transport"] or "push", push_ref=info["push_ref"],
+                         delay_s=delay, since_push_ms=delivery.elapsed(received),
+                         requested=delivery.stamp())
+            token = delivery.CAUSE.set((asyncio.current_task(), cause))
+            try:
+                await self._coordinator.async_refresh()
+            finally:
+                delivery.CAUSE.reset(token)

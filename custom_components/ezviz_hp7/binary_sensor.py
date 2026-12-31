@@ -14,6 +14,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from . import delivery
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -534,6 +535,8 @@ class Hp7BinaryAlarm(CoordinatorEntity, BinarySensorEntity):
                 self.hass.bus.async_fire(HP7_UNLOCK_EVENT, payload)
 
         self.async_write_ha_state()
+        if triggered:
+            delivery.published(self._attr_translation_key, detail)
 
     @property
     def device_info(self) -> DeviceInfo:
