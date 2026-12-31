@@ -142,6 +142,7 @@ class Channel99Push:
         state: dict[str, Any],
         save_state: Callable[[dict[str, Any]], None],
         on_message: Callable[[dict[str, Any]], None],
+        observe: Callable[..., None] | None = None,
     ) -> None:
         self._account = account
         self._password = password
@@ -149,6 +150,7 @@ class Channel99Push:
         self._stored = state
         self._save_state = save_state
         self._on_message = on_message
+        self._observe = observe
         self._feature_code = feature_code(account)
         self._http = requests.Session()
         self._http.headers.update({**_HEADERS, "featureCode": self._feature_code})
@@ -178,7 +180,9 @@ class Channel99Push:
                 self._save,
                 self._receive,
                 prepare=self._prepare,
-            )
+                observe=self._observe,
+            ),
+            observe=self._observe,
         )
         self._worker.start()
 
@@ -261,7 +265,9 @@ class Channel99Push:
         try:
             message = json.loads(payload)
         except ValueError:
-            _LOGGER.debug("EZVIZ channel-99: undecodable push %r", payload[:200])
+            if self._observe:
+                self._observe("invalid_push")
+            _LOGGER.debug("EZVIZ channel-99: undecodable push")
             return
         if not isinstance(message, dict):
             return

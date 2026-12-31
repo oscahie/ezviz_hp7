@@ -42,6 +42,7 @@ class Channel99Session:
         on_message: Callable[[bytes], None],
         *,
         prepare: Callable[[], None] | None = None,
+        observe: Callable[..., None] | None = None,
         is_current: Callable[[], bool] | None = None,
     ) -> None:
         self.endpoint = endpoint
@@ -51,6 +52,7 @@ class Channel99Session:
         self.save = save
         self.on_message = on_message
         self.prepare = prepare
+        self._observe = observe
         self.is_current = is_current or (lambda: True)
         self._lock = Lock()
         self._closed = Event()
@@ -60,6 +62,9 @@ class Channel99Session:
         self._failure: EzvizPushFatalError | None = None
         self.last_disconnect_reason: int | None = None
         self.last_loop_result: int | None = None
+        self.last_loop_at: float | None = None
+        self.last_publish_at: float | None = None
+        self.publish_count = 0
         self._lbs: LbsConnection | None = None
         self._mqtt: mqtt.Client | None = None
 
@@ -81,6 +86,9 @@ class Channel99Session:
             "subscribe_reasons": self.last_subscribe_reasons,
             "disconnect_reason": self.last_disconnect_reason,
             "loop_result": self.last_loop_result,
+            "loop_age_s": round(monotonic() - self.last_loop_at, 2) if self.last_loop_at else None,
+            "mqtt_publishes": self.publish_count,
+            "publish_age_s": round(monotonic() - self.last_publish_at, 2) if self.last_publish_at else None,
             "failure_type": type(self._failure).__name__ if self._failure else None,
         }
 
@@ -141,6 +149,7 @@ class Channel99Session:
             while not stopped.is_set() and not self._closed.is_set() and self.is_current():
                 result = client.loop(timeout=1)
                 self.last_loop_result = int(result)
+                self.last_loop_at = monotonic()
                 if self._failure is not None:
                     raise self._failure
                 if result == mqtt.MQTT_ERR_PROTOCOL and self.last_connect_reason is None:
@@ -150,6 +159,8 @@ class Channel99Session:
                     )
                     raise self._failure
                 if result != mqtt.MQTT_ERR_SUCCESS:
+                    if self._observe:
+                        self._observe("loop_exit", result=int(result))
                     return
                 if not self.ready.is_set() and monotonic() >= deadline:
                     raise TimeoutError("MQTT connection/subscription acknowledgement timed out")
@@ -260,9 +271,13 @@ class Channel99Session:
                 c.disconnect()  # Malformed acknowledgement, not proof of authorization failure.
             else:
                 self.ready.set()
+                if self._observe:
+                    self._observe("subscribed", qos=reasons[0].value)
 
         def received(c: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
             if not self._closed.is_set() and self.is_current():
+                self.publish_count += 1
+                self.last_publish_at = monotonic()
                 self._receive(c, msg, credentials.session_key)
 
         def disconnected(
@@ -270,6 +285,8 @@ class Channel99Session:
         ) -> None:
             self.ready.clear()
             self.last_disconnect_reason = reason.value
+            if self._observe:
+                self._observe("disconnected", reason=reason.value)
 
         client.on_disconnect = disconnected
         client.on_connect = connected

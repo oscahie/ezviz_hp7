@@ -31,11 +31,12 @@ class PushWorker:
     is used: reconnecting with an old session key is not sufficient.
     """
 
-    def __init__(self, factory: Callable[[], PushSession], *, retry_delay: float = 30) -> None:
+    def __init__(self, factory: Callable[[], PushSession], *, retry_delay: float = 30, observe: Callable[..., None] | None = None) -> None:
         if retry_delay <= 0:
             raise ValueError("Retry delay must be positive")
         self.failure: EzvizPushFatalError | None = None
         self.factory = factory
+        self._observe = observe
         self.retry_delay = retry_delay
         self._lock = Lock()
         self._stopped = Event()
@@ -121,6 +122,8 @@ class PushWorker:
                     self._state = "connecting"
                     session = self.factory()
                     self._session = session
+                if self._observe:
+                    self._observe("connect_attempt", attempt=self._attempts)
                 session.run(self._stopped)
                 if not self._stopped.is_set():
                     with self._lock:
@@ -140,6 +143,8 @@ class PushWorker:
                         self._state = "retry_wait"
                     _LOGGER.warning("Channel-99 connection interrupted; retry scheduled")
             finally:
+                if self._observe:
+                    self._observe("session_end", health=self.diagnostics())
                 if session is not None:
                     self._close(session)
                 with self._lock:

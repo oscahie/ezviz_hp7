@@ -8,6 +8,7 @@ from homeassistant.components.event import EventEntity
 from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import delivery
 from .const import DOMAIN
 
 if TYPE_CHECKING:
@@ -121,6 +122,7 @@ class Hp7UnlockEvent(CoordinatorEntity, EventEntity):
         )
         _LOGGER.debug("Unlock event %s (%s) at %s", event_type, user, when)
         self.async_write_ha_state()
+        delivery.published("event.unlock", unlock.get("record"))
 
     @property
     def device_info(self):

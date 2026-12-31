@@ -12,6 +12,7 @@ import requests
 from homeassistant.util import dt as dt_util
 from requests.exceptions import RequestException
 
+from . import delivery
 from .pylocalapi.client import EzvizClient
 from .pylocalapi.exceptions import EzvizAuthVerificationCode
 from .pylocalapi.camera import EzvizCamera
@@ -23,8 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_DOOR_LOCK_NO = 2
 DEFAULT_GATE_LOCK_NO = 1
-# How long a fetched ChimeMusic blob stays valid. Must be > the coordinator
-# poll interval so consecutive ticks reuse it (#44).
+# One ChimeMusic read per minute per device, shared by all chime fields.
 CHIME_CACHE_TTL = 60.0
 # After this many failed ChimeMusic reads in a row, stop asking every poll
 # and back off: CHIME_RETRY_BACKOFF, doubling on each further failure up to
@@ -38,7 +38,7 @@ CHIME_ISSUE_AFTER = 3600.0
 # rather than flipping the entities to unknown on a single cloud hiccup.
 CHIME_STALE_MAX = 900.0
 # Spacing between token re-login attempts once the client has lost its token,
-# so a sustained cloud outage doesn't turn into a login on every 15 s poll —
+# so a sustained cloud outage doesn't turn into a login on every poll —
 # the rate-limit risk the coordinator's single-shot force_relogin avoids.
 TOKEN_RELOGIN_BACKOFF = 300.0
 # A hang-up press with no doorbell call in the cloud ring log for this long
@@ -285,6 +285,7 @@ class Hp7Api:
         state: dict[str, Any],
         save_state: Any,
         on_message: Any,
+        observe: Any = None,
     ) -> Any:
         """Start the channel-99 long link (calls + alarms) and return it.
 
@@ -298,7 +299,7 @@ class Hp7Api:
             raise Channel99Error("no stored password for the app-profile login")
         host = (self._token or {}).get("api_url") or self._url
         push = Channel99Push(
-            self._username, self._password, host, state, save_state, on_message
+            self._username, self._password, host, state, save_state, on_message, observe
         )
         try:
             push.start()
@@ -770,9 +771,8 @@ class Hp7Api:
         # HTTP GETs per device + monitor every 15s poll, hammering the
         # EZVIZ cloud (log spam, 504 risk). Cache the blob briefly so the
         # five getters in one tick share a single fetch.
-        # TTL must exceed the poll interval, otherwise every cycle re-fetches
-        # (10 s vs a 15 s poll meant the cache never hit across ticks). The
-        # ChimeMusic endpoint is proxied to the doorbell, and that traffic
+        # Event polls skip these getters entirely. The ChimeMusic endpoint
+        # is proxied to the doorbell, and that traffic
         # competes with its LAN streaming task (#44), so we keep the blob for
         # a full minute. Writes invalidate the entry explicitly, and the
         # switches are optimistic (0.13.21), so the UI still reacts instantly.
@@ -1787,6 +1787,25 @@ class Hp7Api:
                 out["defence_on"] = coerced
         return out
 
+    def get_event_status(self, serial: str, timezone: Any) -> dict[str, Any]:
+        """Read only the latest cloud message, with the station's cached time zone."""
+        delivery.mark(executor_start=delivery.stamp())
+        self.ensure_client()
+        if not self._client:
+            return {}
+        # Passing a mapping prevents EzvizCamera.__init__ fetching the pagelist.
+        camera = EzvizCamera(
+            self._client, serial, {"STATUS": {"optionals": {"timeZone": timezone}}}
+        )
+        alarm = camera.status(refresh=True)
+        return {
+            "motion": alarm["Motion_Trigger"],
+            "seconds_last_trigger": alarm["Seconds_Last_Trigger"],
+            "last_alarm_time": alarm["last_alarm_time"],
+            "last_alarm_pic": alarm["last_alarm_pic"],
+            "alarm_name": alarm["last_alarm_type_name"],
+        }
+
     def get_status(
         self,
         serial: str,
@@ -1805,6 +1824,7 @@ class Hp7Api:
             multi-monitor: ``chime_is_on_monitors`` and
             ``chime_volume_monitors`` are dicts keyed by monitor serial.
         """
+        delivery.mark(executor_start=delivery.stamp())
         self.ensure_client()
         if not self._client:
             return {}
@@ -1816,7 +1836,8 @@ class Hp7Api:
             # and `.get(key, {})` returns that None instead of the default when
             # the key is present, so guard with `or {}` to avoid
             # "'NoneType' object has no attribute 'get'".
-            cam_status = camera.status(refresh=True) or {}
+            # Only the event coordinator reads the inbox.
+            cam_status = camera.status(refresh=False) or {}
             wifi_info = cam_status.get("WIFI") or {}
             # EzvizCamera already fetched the pagelist for this serial; reuse
             # that payload for the extra states instead of fetching it again
@@ -1833,11 +1854,7 @@ class Hp7Api:
                 "status": cam_status.get("status"),
                 "wan_ip": cam_status.get("wan_ip"),
                 "pir_status": cam_status.get("PIR_Status"),
-                "motion": cam_status.get("Motion_Trigger"),
-                "seconds_last_trigger": cam_status.get("Seconds_Last_Trigger"),
-                "last_alarm_time": cam_status.get("last_alarm_time"),
-                "last_alarm_pic": cam_status.get("last_alarm_pic"),
-                "alarm_name": cam_status.get("last_alarm_type_name"),
+                "cam_timezone": cam_status.get("cam_timezone"),
                 "ssid": wifi_info.get("ssid"),
                 "signal": wifi_info.get("signal"),
                 "local_ip": cam_status.get("local_ip") or wifi_info.get("address"),
@@ -1915,5 +1932,6 @@ class Hp7Api:
             return status_data
 
         except (KeyError, AttributeError, ValueError, TypeError, RequestException) as exc:
+            delivery.mark(status_error=type(exc).__name__)
             _LOGGER.warning("Failed to get device status for %s: %s", serial, exc)
             return {}
