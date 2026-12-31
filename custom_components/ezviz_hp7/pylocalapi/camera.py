@@ -6,6 +6,7 @@ import datetime
 import logging
 from typing import Any, Literal, TypedDict, cast
 
+from .. import delivery
 from .constants import BatteryCameraWorkMode, DeviceSwitchType, SoundMode
 from .exceptions import PyEzvizError
 from .models import EzvizChimeMusic, EzvizDeviceChimeInfo, EzvizDeviceRecord
@@ -155,12 +156,16 @@ class EzvizCamera:
             self._motion_trigger()
             return
 
-        response = self._client.get_device_messages_list(
-            serials=self._serial,
-            limit=1,
-            date="",
-            end_time="",
-        )
+        delivery.mark(query_start=delivery.stamp())
+        try:
+            response = self._client.get_device_messages_list(
+                serials=self._serial,
+                limit=1,
+                date="",
+                end_time="",
+            )
+        finally:
+            delivery.mark(query_end=delivery.stamp())
         messages = response.get("message") or response.get("messages") or []
         if not isinstance(messages, list):
             messages = []
@@ -173,6 +178,9 @@ class EzvizCamera:
             ),
             None,
         )
+        delivery.mark(message_id=delivery.fingerprint((latest_message or {}).get("msgId")),
+                      event_local=delivery.local_time((latest_message or {}).get("timeStr")),
+                      found=latest_message is not None)
         if latest_message is None:
             _LOGGER.debug(
                 "No unified messages found for %s today",
